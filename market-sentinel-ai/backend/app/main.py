@@ -53,6 +53,8 @@ async def lifespan(app: FastAPI):
 
     async with AsyncSessionLocal() as db:
         await load_control_state(db, get_risk_engine())
+        from app.services.risk.limits import load_limits
+        await load_limits(db)
 
         # The mock broker keeps positions in memory: rebuild them from stored orders
         from sqlalchemy import select
@@ -124,6 +126,20 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # Optional API token: when API_TOKEN is set, every request that changes
+    # something (POST/PUT/PATCH/DELETE) must send "Authorization: Bearer <token>".
+    @app.middleware("http")
+    async def require_api_token(request, call_next):
+        token = get_settings().api_token
+        if token and request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
+            import hmac
+            from fastapi.responses import JSONResponse
+
+            sent = request.headers.get("authorization", "")
+            if not hmac.compare_digest(sent.encode(), f"Bearer {token}".encode()):
+                return JSONResponse(status_code=401, content={"detail": "Missing or wrong API token"})
+        return await call_next(request)
 
     # Register all routers
     app.include_router(ws_router)

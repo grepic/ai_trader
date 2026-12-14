@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.deps import Broker, DbSession, Risk
 from app.services.risk.state import save_control_state, sync_daily_stats
+from app.services.risk import limits as risk_limits
 from app.api.rate_limit import bot_control_limiter
 from app.config import get_settings
 from app.schemas.core import RiskStatusOut
@@ -57,7 +58,7 @@ async def resume_bot(risk: Risk, db: DbSession):
     if risk.get_status()["emergency_stopped"]:
         raise HTTPException(
             status_code=400,
-            detail="Cannot resume: emergency stop is active. Contact admin to reset.",
+            detail="Cannot resume: emergency stop is active. Reset it first (POST /api/bot/reset-emergency).",
         )
     risk.resume()
     await save_control_state(db, risk)
@@ -94,3 +95,29 @@ async def emergency_stop(risk: Risk, broker: Broker, db: DbSession):
         "positions_closed": closed,
         "positions_failed": failed,
     }
+
+
+@router.post("/bot/reset-emergency", dependencies=[Depends(bot_control_limiter)])
+async def reset_emergency(risk: Risk, db: DbSession):
+    """Clear the emergency stop. The bot stays PAUSED until resumed explicitly."""
+    risk.reset_emergency_stop()
+    risk.pause()
+    await save_control_state(db, risk)
+    return {"status": "paused", "message": "Emergency stop cleared. Bot is paused; press Resume to start trading."}
+
+
+@router.get("/risk/limits")
+async def get_risk_limits():
+    return risk_limits.describe_limits()
+
+
+@router.put("/risk/limits", dependencies=[Depends(bot_control_limiter)])
+async def update_risk_limits(changes: dict[str, float], db: DbSession):
+    """Change risk limits. They can only be made stricter than the .env values."""
+    try:
+        clean = risk_limits.validate_limits(changes)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    risk_limits.apply_limits(clean)
+    await risk_limits.save_limits(db, clean)
+    return risk_limits.describe_limits()

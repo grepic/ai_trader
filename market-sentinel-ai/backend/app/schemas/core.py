@@ -263,6 +263,7 @@ class BacktestRequest(BaseModel):
     end_date: str
     initial_capital: float = 10000.0
     strategy: str = "news_momentum"
+    max_trade_size_usd: float | None = None  # default: MAX_TRADE_SIZE_USD
 
 
 class BacktestResult(BaseModel):
@@ -284,6 +285,10 @@ class BacktestResult(BaseModel):
     best_trade: dict[str, Any] | None
     worst_trade: dict[str, Any] | None
     equity_curve: list[dict[str, Any]]
+    signal_mode: str = "price_volume_proxy"  # stored_signals | price_volume_proxy
+    data_source: str = "synthetic"  # yfinance | synthetic
+    trades: list[dict[str, Any]] = []
+    notes: list[str] = []
 
 
 # --- System Logs ---
