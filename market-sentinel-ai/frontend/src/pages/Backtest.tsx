@@ -9,7 +9,8 @@ const DEFAULT_TICKERS = ['AAPL', 'MSFT', 'NVDA']
 const DEFAULT_STRATEGIES = [
   { value: 'news_momentum', label: 'News Momentum' },
   { value: 'earnings_surprise', label: 'Earnings Surprise' },
-  { value: 'social_sentiment', label: 'Social Sentiment Alert-Only' },
+  { value: 'analyst_rating', label: 'Analyst Rating' },
+  { value: 'conservative', label: 'Conservative' },
 ]
 
 export function Backtest() {
@@ -117,12 +118,30 @@ export function Backtest() {
 
         {error && <p className="mt-2 text-sm text-red-500">{error}</p>}
         <p className="mt-2 text-xs text-gray-400">
-          Note: Uses synthetic price data for demo. Replace with real OHLCV data in production.
+          Replays the bot's stored AI signals over daily prices from Yahoo Finance. Without stored signals it
+          uses a price/volume proxy; without price data it uses synthetic prices. The result says which.
         </p>
       </Card>
 
       {result && (
         <>
+          <div
+            className={`rounded-lg border p-3 text-xs space-y-1 ${
+              result.data_source.includes('synthetic') || result.signal_mode === 'price_volume_proxy'
+                ? 'bg-yellow-50 border-yellow-200 text-yellow-800'
+                : 'bg-blue-50 border-blue-200 text-blue-800'
+            }`}
+          >
+            <p>
+              <strong>Signals:</strong>{' '}
+              {result.signal_mode === 'stored_signals' ? 'stored AI signals' : 'price/volume proxy (no stored signals)'}
+              {' · '}
+              <strong>Prices:</strong> {result.data_source}
+            </p>
+            {result.notes.map((n, i) => (
+              <p key={i}>{n}</p>
+            ))}
+          </div>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <StatCard
               label="Total Return"
@@ -196,6 +215,37 @@ export function Backtest() {
                   />
                 </LineChart>
               </ResponsiveContainer>
+            </Card>
+          )}
+
+          {result.trades.length > 0 && (
+            <Card title="Trades" subtitle={`Last ${result.trades.length}`}>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-gray-400">
+                      <th className="py-1 pr-3">Ticker</th>
+                      <th className="py-1 pr-3">Entry</th>
+                      <th className="py-1 pr-3">Exit</th>
+                      <th className="py-1 pr-3 text-right">P&amp;L</th>
+                      <th className="py-1">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {result.trades.map((t, i) => (
+                      <tr key={i} className="border-t border-gray-100">
+                        <td className="py-1 pr-3 font-medium">{t.ticker}</td>
+                        <td className="py-1 pr-3">{t.entry_date} @ ${t.entry_price.toFixed(2)}</td>
+                        <td className="py-1 pr-3">{t.exit_date} @ ${t.exit_price.toFixed(2)}</td>
+                        <td className={`py-1 pr-3 text-right ${t.pnl >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                          {t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)} ({t.pnl_pct.toFixed(1)}%)
+                        </td>
+                        <td className="py-1 text-gray-500">{t.exit_reason.replace(/_/g, ' ')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </Card>
           )}
 

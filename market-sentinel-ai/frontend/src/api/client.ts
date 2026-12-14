@@ -6,6 +6,7 @@ import type {
   OverviewData,
   PositionSnapshot,
   PortfolioSnapshot,
+  RiskLimits,
   RiskStatus,
   SourceItem,
   SystemLog,
@@ -16,10 +17,22 @@ import type {
 
 const BASE = ''  // same origin via Vite proxy
 
+// API token for control actions (only needed when the backend has API_TOKEN set).
+// Stored in this browser only; set it on the Settings page.
+const TOKEN_KEY = 'sentinel_api_token'
+export const getApiToken = () => localStorage.getItem(TOKEN_KEY) ?? ''
+export const setApiToken = (token: string) => {
+  if (token) localStorage.setItem(TOKEN_KEY, token)
+  else localStorage.removeItem(TOKEN_KEY)
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  const token = getApiToken()
+  if (token) headers.Authorization = `Bearer ${token}`
   const resp = await fetch(`${BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers,
   })
   if (!resp.ok) {
     const err = await resp.text()
@@ -65,9 +78,14 @@ export const getRiskStatus = () => request<RiskStatus>('/api/risk/status')
 export const pauseBot = () => request<{ status: string }>('/api/bot/pause', { method: 'POST' })
 export const resumeBot = () => request<{ status: string }>('/api/bot/resume', { method: 'POST' })
 export const emergencyStop = () =>
-  request<{ status: string; positions_closed: string[] }>('/api/bot/emergency-stop', {
+  request<{ status: string; positions_closed: string[]; positions_failed?: string[] }>('/api/bot/emergency-stop', {
     method: 'POST',
   })
+export const resetEmergency = () =>
+  request<{ status: string; message?: string }>('/api/bot/reset-emergency', { method: 'POST' })
+export const getRiskLimits = () => request<RiskLimits>('/api/risk/limits')
+export const updateRiskLimits = (changes: Record<string, number>) =>
+  request<RiskLimits>('/api/risk/limits', { method: 'PUT', body: JSON.stringify(changes) })
 
 // --- Watchlist ---
 export const getWatchlist = () => request<WatchlistTicker[]>('/api/watchlist')

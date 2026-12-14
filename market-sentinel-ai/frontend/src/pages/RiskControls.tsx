@@ -1,9 +1,95 @@
 import { useState } from 'react'
-import { emergencyStop, getRiskStatus, pauseBot, resumeBot } from '../api/client'
+import {
+  emergencyStop,
+  getRiskLimits,
+  getRiskStatus,
+  pauseBot,
+  resetEmergency,
+  resumeBot,
+  updateRiskLimits,
+} from '../api/client'
 import { useApi } from '../hooks/useApi'
 import { Badge } from '../components/ui/Badge'
 import { Card } from '../components/ui/Card'
-import { AlertTriangle, CheckCircle, Pause, Play, StopCircle } from 'lucide-react'
+import { AlertTriangle, CheckCircle, Pause, Play, RotateCcw, StopCircle } from 'lucide-react'
+
+const LIMIT_LABELS: Record<string, string> = {
+  max_daily_loss_usd: 'Max daily loss ($)',
+  max_trade_size_usd: 'Max trade size ($)',
+  max_open_positions: 'Max open positions',
+  max_trades_per_day: 'Max trades per day',
+  max_trades_per_ticker_per_day: 'Max trades per ticker per day',
+  max_ticker_exposure_usd: 'Max exposure per ticker ($)',
+  min_confidence_to_trade: 'Min AI confidence to trade',
+  trade_cooldown_seconds: 'Cooldown per ticker (s)',
+  stop_loss_pct: 'Stop-loss (%)',
+  take_profit_pct: 'Take-profit (%)',
+}
+
+function RiskLimitsEditor() {
+  const { data, refetch } = useApi(getRiskLimits, [])
+  const [edits, setEdits] = useState<Record<string, string>>({})
+  const [msg, setMsg] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  if (!data) return null
+
+  const save = async () => {
+    const changes: Record<string, number> = {}
+    for (const [k, v] of Object.entries(edits)) {
+      if (v !== '' && Number(v) !== data[k].value) changes[k] = Number(v)
+    }
+    if (Object.keys(changes).length === 0) return
+    setSaving(true)
+    setMsg(null)
+    try {
+      await updateRiskLimits(changes)
+      setEdits({})
+      setMsg('Saved.')
+      await refetch()
+    } catch (e) {
+      setMsg(`Error: ${e instanceof Error ? e.message : 'Unknown'}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Card title="Risk Limits" subtitle="You can make limits stricter here. Looser than .env needs a .env change and restart.">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+        {Object.entries(data).map(([key, lim]) => (
+          <label key={key} className="flex items-center justify-between gap-3 bg-gray-50 rounded-lg p-2">
+            <span>
+              <span className="block text-gray-700">{LIMIT_LABELS[key] ?? key}</span>
+              <span className="block text-xs text-gray-400">
+                allowed {lim.allowed[0]} – {lim.allowed[1]} · .env {lim.env_value}
+              </span>
+            </span>
+            <input
+              type="number"
+              step="any"
+              min={lim.allowed[0]}
+              max={lim.allowed[1]}
+              value={edits[key] ?? String(lim.value)}
+              onChange={(e) => setEdits({ ...edits, [key]: e.target.value })}
+              className="w-24 px-2 py-1 border border-gray-200 rounded text-right"
+            />
+          </label>
+        ))}
+      </div>
+      <div className="mt-3 flex items-center gap-3">
+        <button
+          onClick={save}
+          disabled={saving}
+          className="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-50"
+        >
+          {saving ? 'Saving…' : 'Save limits'}
+        </button>
+        {msg && <p className="text-sm text-gray-600">{msg}</p>}
+      </div>
+    </Card>
+  )
+}
 
 export function RiskControls() {
   const { data, loading, refetch } = useApi(getRiskStatus, [], 10_000)
@@ -30,7 +116,8 @@ export function RiskControls() {
     setActionMsg(null)
     try {
       const r = await emergencyStop()
-      setActionMsg(`Emergency stop activated. Closed: ${r.positions_closed.join(', ') || 'none'}`)
+      const failed = r.positions_failed?.length ? ` FAILED to close: ${r.positions_failed.join(', ')}` : ''
+      setActionMsg(`Emergency stop activated. Closed: ${r.positions_closed.join(', ') || 'none'}.${failed}`)
       await refetch()
     } catch (e) {
       setActionMsg(`Error: ${e instanceof Error ? e.message : 'Unknown'}`)
@@ -152,6 +239,19 @@ export function RiskControls() {
               >
                 <StopCircle className="w-4 h-4" /> Emergency Stop
               </button>
+              {data.emergency_stopped && (
+                <button
+                  onClick={() => {
+                    if (confirm('Clear the emergency stop? The bot stays paused until you press Resume.')) {
+                      doAction(resetEmergency)
+                    }
+                  }}
+                  disabled={actionLoading}
+                  className="flex items-center gap-2 px-4 py-2 bg-gray-700 text-white rounded-lg text-sm font-medium hover:bg-gray-800 disabled:opacity-40"
+                >
+                  <RotateCcw className="w-4 h-4" /> Reset Emergency Stop
+                </button>
+              )}
             </div>
 
             {actionMsg && (
@@ -161,25 +261,11 @@ export function RiskControls() {
             )}
           </Card>
 
-          {/* Risk parameters (read-only view) */}
-          <Card title="Risk Parameters" subtitle="Configured via environment variables">
-            <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-sm">
-              {[
-                { label: 'Max Daily Loss', value: `$${data.max_daily_loss_usd}` },
-                { label: 'Max Open Positions', value: data.max_open_positions },
-                { label: 'Paper Mode', value: data.paper_mode ? 'Yes' : 'No' },
-              ].map(({ label, value }) => (
-                <div key={label} className="bg-gray-50 rounded-lg p-3">
-                  <p className="text-xs text-gray-400">{label}</p>
-                  <p className="font-semibold text-gray-800">{value}</p>
-                </div>
-              ))}
-            </div>
-            <p className="mt-3 text-xs text-gray-400">
-              To change risk limits, update environment variables in .env and restart the service.
-              Real trading requires <code className="bg-gray-100 px-1 py-0.5 rounded">REAL_TRADING_ENABLED=true</code> AND <code className="bg-gray-100 px-1 py-0.5 rounded">PAPER_TRADING_ONLY=false</code>.
-            </p>
-          </Card>
+          <RiskLimitsEditor />
+          <p className="text-xs text-gray-400">
+            Real trading requires <code className="bg-gray-100 px-1 py-0.5 rounded">REAL_TRADING_ENABLED=true</code> AND{' '}
+            <code className="bg-gray-100 px-1 py-0.5 rounded">PAPER_TRADING_ONLY=false</code> in .env.
+          </p>
         </>
       )}
     </div>

@@ -12,14 +12,14 @@ An automated AI-powered stock trading assistant.
 
 | Module | Description |
 |--------|-------------|
-| **Data Ingestion** | Pluggable sources: NewsAPI, SEC EDGAR, Reddit, mock news |
-| **Source Verification** | Credibility scoring, corroboration detection, deduplication |
+| **Data Ingestion** | NewsAPI, SEC EDGAR 8-K filings, Alpha Vantage earnings calendar, X (Twitter), Reddit; demo news only with `DEMO_MODE=true` |
+| **Source Verification** | Credibility scoring, corroboration by independent publishers, deduplication |
 | **AI Analysis** | OpenAI-compatible LLM produces structured JSON signals |
-| **Risk Engine** | Deterministic safety gate — daily loss, position limits, emergency stop |
+| **Risk Engine** | Deterministic safety gate — daily loss, trade counts, exposure, cooldown, spread, volatility, price/volume confirmation, emergency stop |
 | **Paper Trading** | Alpaca paper trading integration with mock fallback |
 | **Reporting** | Telegram + Email alerts, daily/morning reports |
 | **Dashboard** | React + TypeScript dashboard with real-time updates |
-| **Backtesting** | Replay historical signals with performance metrics |
+| **Backtesting** | Replays stored AI signals over daily prices (or a price/volume proxy) with the live exit rules |
 
 ---
 
@@ -46,8 +46,26 @@ Services:
 - **Backend API**: http://localhost:8000
 - **Frontend Dashboard**: http://localhost:3000
 - **API Docs**: http://localhost:8000/docs
-- **PostgreSQL**: localhost:5432
-- **Redis**: localhost:6379
+
+PostgreSQL and Redis are only reachable inside the Docker network, and the
+backend port is bound to this machine only.
+
+### 2b. First run: see it working
+
+Without news API keys the bot has nothing to read. To watch the whole
+pipeline on made-up news, set in `.env`:
+
+```env
+DEMO_MODE=true                 # fake news, marked [DEMO] everywhere
+MOCK_MARKET_ALWAYS_OPEN=true   # mock broker trades outside market hours
+```
+
+Turn both off again before you look at real results. For real news add at
+least one of `NEWSAPI_KEY`, `SEC_USER_AGENT` (free, "Name email"),
+`ALPHAVANTAGE_KEY`, `TWITTER_BEARER_TOKEN`.
+
+If the dashboard is reachable by anyone else, set `API_TOKEN` and enter the
+same token on the dashboard's Settings page.
 
 ### 3. Check health
 
@@ -148,6 +166,25 @@ MIN_CONFIDENCE_TO_TRADE=80       # AI confidence threshold to execute
 MIN_CONFIDENCE_FOR_ALERT=50      # Alert threshold (no trade)
 ALLOW_SHORTING=false             # Shorting disabled by default
 ALLOW_OPTIONS=false              # Options disabled by default
+MAX_TRADES_PER_DAY=20            # New entries per day (exits always allowed)
+MAX_TRADES_PER_TICKER_PER_DAY=3
+MAX_TICKER_EXPOSURE_USD=50       # Max total holding in one ticker
+TRADE_COOLDOWN_SECONDS=300       # Pause between trades in the same ticker
+STOP_LOSS_PCT=3
+TAKE_PROFIT_PCT=5
+```
+
+These can be made **stricter** from the dashboard (Risk Controls page), never
+looser than `.env`.
+
+### Market checks before every BUY
+
+```env
+MAX_SPREAD_PCT=0.5                       # Skip illiquid quotes
+EXTREME_VOLATILITY_PCT=8                 # Skip if the stock already moved this much today
+ALLOW_EXTREME_VOLATILITY=false
+REQUIRE_PRICE_VOLUME_CONFIRMATION=true   # Price must move with the news, on above-normal volume
+MIN_RELATIVE_VOLUME=1.0
 ```
 
 ### Broker (Alpaca)
@@ -257,6 +294,9 @@ Full interactive docs available at: http://localhost:8000/docs
 | POST | `/api/bot/pause` | Pause the bot |
 | POST | `/api/bot/resume` | Resume the bot |
 | POST | `/api/bot/emergency-stop` | Emergency stop + close all |
+| POST | `/api/bot/reset-emergency` | Clear emergency stop (bot stays paused) |
+| GET | `/api/risk/limits` | Current limits and what is allowed |
+| PUT | `/api/risk/limits` | Make limits stricter |
 | GET | `/api/watchlist` | List watchlist |
 | POST | `/api/watchlist` | Add ticker |
 | DELETE | `/api/watchlist/{ticker}` | Remove ticker |
@@ -266,6 +306,8 @@ Full interactive docs available at: http://localhost:8000/docs
 | POST | `/api/positions/{ticker}/close` | Close a specific open position |
 | POST | `/api/backtest/run` | Run backtest |
 | WS  | `/ws` | Real-time event stream |
+
+With `API_TOKEN` set, every POST/PUT/DELETE needs `Authorization: Bearer <token>`.
 
 ---
 
@@ -328,9 +370,10 @@ If ANY check fails, the trade is blocked and the reason is logged.
 | `ingest_data` | Every 2 min | Collect from all data sources |
 | `process_signals` | Every 1 min | Verify → AI → Risk → Trade |
 | `portfolio_snapshot` | Every 5 min | Save portfolio state + WS broadcast |
-| `risk_monitor` | Every 10 min | Alert at 70%/100% of daily loss limit |
-| `morning_report` | 9:00 AM ET | Pre-market briefing |
-| `daily_report` | 4:30 PM ET | End-of-day summary |
+| `risk_monitor` | Every 10 min | Stop-loss / take-profit, alert at 70%/100% of daily loss limit |
+| `reconcile_orders` | Every 1 min | Update pending orders from the broker |
+| `morning_report` | 9:00 AM ET, Mon–Fri | Pre-market briefing |
+| `daily_report` | 4:30 PM ET, Mon–Fri | End-of-day summary |
 
 ---
 

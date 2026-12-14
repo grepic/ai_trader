@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { addTicker, getWatchlist, removeTicker } from '../api/client'
+import { addTicker, getApiToken, getWatchlist, removeTicker, setApiToken } from '../api/client'
 import { useApi } from '../hooks/useApi'
 import { Badge } from '../components/ui/Badge'
 import { Card } from '../components/ui/Card'
@@ -11,6 +11,8 @@ export function Settings() {
   const [newName, setNewName] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [removing, setRemoving] = useState<string | null>(null)
+  const [token, setToken] = useState(getApiToken())
+  const [tokenSaved, setTokenSaved] = useState(false)
 
   const handleAdd = async () => {
     if (!newTicker.trim()) return
@@ -40,6 +42,31 @@ export function Settings() {
   return (
     <div className="space-y-6">
       <h1 className="text-xl font-bold text-gray-900">Settings</h1>
+
+      <Card title="API Token" subtitle="Needed for control buttons when the backend has API_TOKEN set. Stored only in this browser.">
+        <div className="flex gap-2">
+          <input
+            type="password"
+            placeholder="API token"
+            value={token}
+            onChange={(e) => {
+              setToken(e.target.value)
+              setTokenSaved(false)
+            }}
+            className="px-3 py-1.5 text-sm border border-gray-200 rounded-lg flex-1 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+          <button
+            onClick={() => {
+              setApiToken(token.trim())
+              setTokenSaved(true)
+            }}
+            className="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700"
+          >
+            Save
+          </button>
+        </div>
+        {tokenSaved && <p className="mt-2 text-xs text-green-600">Saved in this browser.</p>}
+      </Card>
 
       {/* Watchlist */}
       <Card title="Watchlist Tickers" subtitle="Tickers the bot monitors and may trade">

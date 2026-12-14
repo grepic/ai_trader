@@ -14,8 +14,7 @@ services:
       POSTGRES_DB: market_sentinel
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
+    # No published port: only the backend (inside the compose network) needs the DB.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sentinel -d market_sentinel"]
       interval: 10s
@@ -29,8 +28,7 @@ services:
     image: redis:7-alpine
     container_name: sentinel_redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    # No published port: Redis is internal only.
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -54,7 +52,8 @@ services:
       PAPER_TRADING_ONLY: "true"
       REAL_TRADING_ENABLED: "false"
     ports:
-      - "8000:8000"
+      # Bound to this machine only. The dashboard reaches the API through the frontend.
+      - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy

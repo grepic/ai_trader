@@ -12,6 +12,14 @@ export interface BotStatus {
   last_updated: string
 }
 
+export interface RiskLimit {
+  value: number
+  env_value: number
+  kind: 'ceiling' | 'floor' | 'range'
+  allowed: [number, number]
+}
+export type RiskLimits = Record<string, RiskLimit>
+
 export interface RiskStatus {
   bot_running: boolean
   paper_mode: boolean
@@ -197,4 +205,18 @@ export interface BacktestResult {
   best_trade: { ticker: string; pnl: number; date: string } | null
   worst_trade: { ticker: string; pnl: number; date: string } | null
   equity_curve: { date: string; equity: number }[]
+  signal_mode: 'stored_signals' | 'price_volume_proxy'
+  data_source: string
+  trades: {
+    ticker: string
+    entry_date: string
+    exit_date: string
+    entry_price: number
+    exit_price: number
+    quantity: number
+    pnl: number
+    pnl_pct: number
+    exit_reason: string
+  }[]
+  notes: string[]
 }
