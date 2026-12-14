@@ -5,6 +5,7 @@ python-multipart==0.0.18
 
 # Database
 sqlalchemy==2.0.36
+greenlet>=3.1  # required by SQLAlchemy async on Python 3.12+
 asyncpg==0.30.0
 aiosqlite==0.20.0
 alembic==1.14.0
@@ -17,7 +18,7 @@ pydantic-settings==2.6.1
 httpx==0.28.1
 
 # Market data
-yfinance>=0.2.40
+yfinance>=0.2.40,<2.0
 
 # Scheduler
 apscheduler==3.10.4

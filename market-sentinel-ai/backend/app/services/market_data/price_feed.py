@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -44,8 +45,9 @@ def _fetch_live_sync(ticker: str) -> float | None:
             return float(price)
         # Fallback: recent 1-minute bars
         data = yf.download(ticker, period="1d", interval="1m", progress=False, auto_adjust=True)
-        if not data.empty:
-            return float(data["Close"].iloc[-1])
+        closes = _column(data, "Close", ticker)
+        if closes:
+            return closes[-1]
     except Exception as e:
         logger.debug("yfinance live price failed for %s: %s", ticker, e)
     return None
@@ -62,7 +64,30 @@ async def get_historical_prices(
     return await loop.run_in_executor(None, _fetch_historical_sync, ticker, start, end)
 
 
-def _fetch_historical_sync(ticker: str, start: date, end: date) -> list[float] | None:
+def _column(data: Any, field: str, ticker: str) -> list[float]:
+    """
+    Return one OHLCV column as a list of floats.
+
+    yfinance >= 0.2.48 returns MultiIndex columns like ("Close", "AAPL") even for
+    a single ticker, while older versions return a flat "Close" column. Handle both.
+    """
+    if data is None or getattr(data, "empty", True) or field not in data.columns.get_level_values(0):
+        return []
+    col = data[field]
+    if hasattr(col, "columns"):  # DataFrame -> MultiIndex case
+        col = col[ticker] if ticker in col.columns else col.iloc[:, 0]
+    return [float(v) for v in col.tolist() if v == v]  # drop NaN
+
+
+@dataclass(frozen=True)
+class DailyBar:
+    day: date
+    close: float
+    volume: float
+
+
+def _fetch_bars_sync(ticker: str, start: date, end: date) -> list[DailyBar] | None:
+    """Daily bars (trading days only, with real dates). None on failure."""
     try:
         import yfinance as yf
         # Extra day buffer so end date is inclusive
@@ -75,13 +100,28 @@ def _fetch_historical_sync(ticker: str, start: date, end: date) -> list[float] |
             progress=False,
             auto_adjust=True,
         )
-        if data.empty or len(data) < 2:
+        if data is None or data.empty or len(data) < 2:
             logger.warning("yfinance: no data for %s (%s – %s)", ticker, start, end)
             return None
-        return [float(p) for p in data["Close"].tolist()]
+        closes = _column(data, "Close", ticker)
+        volumes = _column(data, "Volume", ticker) or [0.0] * len(closes)
+        days = [d.date() if hasattr(d, "date") else d for d in data.index]
+        if len(closes) != len(days):
+            # NaN rows were dropped from closes; fall back to positional zip
+            days = days[: len(closes)]
+        if len(volumes) != len(closes):
+            volumes = [0.0] * len(closes)
+        bars = [DailyBar(day=d, close=c, volume=v) for d, c, v in zip(days, closes, volumes)]
+        return bars if len(bars) >= 2 else None
     except Exception as e:
         logger.warning("yfinance historical failed for %s: %s", ticker, e)
         return None
+
+
+def _fetch_historical_sync(ticker: str, start: date, end: date) -> list[float] | None:
+    """Closing prices only (oldest → newest). None on failure."""
+    bars = _fetch_bars_sync(ticker, start, end)
+    return [b.close for b in bars] if bars else None
 
 
 def invalidate_cache(ticker: str | None = None) -> None:

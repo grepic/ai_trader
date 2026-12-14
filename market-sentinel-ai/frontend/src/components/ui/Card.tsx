@@ -5,7 +5,7 @@ interface CardProps {
   children: ReactNode
   className?: string
   title?: string
-  subtitle?: string
+  subtitle?: ReactNode
 }
 
 export function Card({ children, className, title, subtitle }: CardProps) {
@@ -14,7 +14,7 @@ export function Card({ children, className, title, subtitle }: CardProps) {
       {(title || subtitle) && (
         <div className="mb-3">
           {title && <h3 className="text-sm font-semibold text-gray-800">{title}</h3>}
-          {subtitle && <p className="text-xs text-gray-500 mt-0.5">{subtitle}</p>}
+          {subtitle && <div className="text-xs text-gray-500 mt-0.5">{subtitle}</div>}
         </div>
       )}
       {children}

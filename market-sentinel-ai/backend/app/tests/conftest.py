@@ -9,3 +9,25 @@ os.environ["REAL_TRADING_ENABLED"] = "false"
 os.environ["OPENAI_API_KEY"] = "test-key-not-real"
 os.environ["ALPACA_API_KEY"] = ""
 os.environ["ALPACA_SECRET_KEY"] = ""
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_network_market_data(monkeypatch):
+    """
+    Tests must never hit Yahoo Finance. Any yfinance call that a test does not
+    patch itself raises, so code falls back to its offline path (synthetic
+    prices / mock prices). Tests that patch yfinance explicitly still win,
+    because their patch is applied on top of this one.
+    """
+    import yfinance
+
+    def _blocked(*_a, **_kw):
+        raise RuntimeError("network access to yfinance is disabled in tests")
+
+    monkeypatch.setattr(yfinance, "download", _blocked)
+    monkeypatch.setattr(yfinance, "Ticker", _blocked)
+    from app.services.market_data import price_feed
+    price_feed.invalidate_cache()
+    yield

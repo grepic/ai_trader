@@ -1,6 +1,8 @@
-"""Simple in-memory rate limiter for sensitive endpoints."""
+"""Simple in-memory rate limiter for sensitive endpoints.
 
-from __future__ import annotations
+NOTE: no `from __future__ import annotations` here. FastAPI must see the real
+`Request` class in `__call__` to inject it; string annotations break that.
+"""
 
 import time
 from collections import defaultdict
