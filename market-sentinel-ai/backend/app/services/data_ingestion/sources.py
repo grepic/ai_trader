@@ -83,6 +83,21 @@ class MockNewsSource(BaseSource):
                     "content": f"Detailed analysis: {headline}. Market participants are watching closely as {ticker} navigates this development. " * 3,
                     "raw_data": {"mock": True, "sentiment_hint": sentiment_hint, "event_type": event_type},
                 })
+                # Sometimes a second outlet picks up the same story in its own words,
+                # so the corroboration path (and a demo trade) can be seen working.
+                if random.random() < 0.35:
+                    other = random.choice([s for s in ("Reuters", "Bloomberg", "AP", "CNBC") if s != source])
+                    items.append({
+                        "source_name": f"{other} {DEMO_TAG}",
+                        "source_type": self.source_type,
+                        "source_url": f"https://demo.invalid/news/{ticker.lower()}-{random.randint(1000,9999)}",
+                        "author": f"Demo generator ({other}-style)",
+                        "published_at": published + timedelta(minutes=random.randint(1, 20)),
+                        "ticker_detected": ticker,
+                        "headline": f"{DEMO_TAG} {other} report: {headline}",
+                        "content": f"{other} confirms: {headline}. Sources familiar with {ticker} describe the development. " * 3,
+                        "raw_data": {"mock": True, "sentiment_hint": sentiment_hint, "event_type": event_type},
+                    })
         return items
 
 
