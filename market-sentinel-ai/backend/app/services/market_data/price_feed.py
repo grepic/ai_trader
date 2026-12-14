@@ -124,6 +124,36 @@ def _fetch_historical_sync(ticker: str, start: date, end: date) -> list[float] |
     return [b.close for b in bars] if bars else None
 
 
+async def get_live_conditions(ticker: str):
+    """Day move and relative volume from Yahoo (no bid/ask spread available)."""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, _fetch_conditions_sync, ticker.upper())
+
+
+def _fetch_conditions_sync(ticker: str):
+    from app.services.market_data.market_hours import relative_volume
+    from app.services.risk.engine import MarketConditions
+
+    try:
+        import yfinance as yf
+        info = yf.Ticker(ticker).fast_info
+        last = float(info.last_price or 0)
+        prev = float(info.previous_close or 0)
+        vol = float(info.last_volume or 0)
+        avg = float(info.ten_day_average_volume or 0)
+        if last <= 0 or prev <= 0:
+            return None
+        return MarketConditions(
+            spread_pct=None,
+            day_change_pct=round((last / prev - 1) * 100, 3),
+            relative_volume=relative_volume(vol, avg),
+            source="yfinance",
+        )
+    except Exception as e:
+        logger.debug("yfinance conditions failed for %s: %s", ticker, e)
+        return None
+
+
 def invalidate_cache(ticker: str | None = None) -> None:
     """Clear price cache. Pass None to clear all."""
     if ticker:

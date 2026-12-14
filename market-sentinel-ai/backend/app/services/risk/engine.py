@@ -18,6 +18,18 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class MarketConditions:
+    """Live market facts used for confirmation, liquidity and volatility checks.
+
+    Any field may be None when the data source cannot provide it.
+    """
+    spread_pct: float | None = None  # (ask - bid) / mid * 100
+    day_change_pct: float | None = None  # % move vs previous close
+    relative_volume: float | None = None  # today's volume vs normal pace (1.0 = normal)
+    source: str = "unknown"
+
+
+@dataclass
 class RiskCheckResult:
     passed: bool
     reasons: list[str] = field(default_factory=list)
@@ -35,8 +47,9 @@ class RiskEngine:
     """
     Deterministic risk gate that all trade decisions must pass.
 
-    State is in-memory and reset at instantiation. In production, persist
-    daily_loss and trade counts to DB for crash-safety.
+    One shared instance is used by the API and the scheduler (see
+    app.services.risk.state). Pause/emergency stop are persisted in the
+    database; daily counters are recalculated from order history.
     """
 
     def __init__(self, broker: "BrokerClient | None" = None):
@@ -46,6 +59,7 @@ class RiskEngine:
         self._emergency_stopped: bool = False
         self._manual_paused: bool = False
         self._daily_loss_usd: float = 0.0
+        self._daily_realized_pnl: float = 0.0
         self._trades_today: int = 0
         self._trades_per_ticker_today: dict[str, int] = {}
         self._last_trade_date: date = date.today()
@@ -85,19 +99,58 @@ class RiskEngine:
         today = date.today()
         if today != self._last_trade_date:
             self._daily_loss_usd = 0.0
+            self._daily_realized_pnl = 0.0
             self._trades_today = 0
             self._trades_per_ticker_today = {}
             self._last_trade_date = today
 
     def record_trade_result(self, ticker: str, pnl: float) -> None:
-        """Call after a trade closes to update daily tracking."""
+        """Add one closed trade's result (used by tests and as a fallback)."""
         self._maybe_reset_daily_counters()
-        if pnl < 0:
-            self._daily_loss_usd += abs(pnl)
+        self._daily_realized_pnl += pnl
+        self._daily_loss_usd = max(0.0, -self._daily_realized_pnl)
         self._trades_today += 1
         self._trades_per_ticker_today[ticker] = (
             self._trades_per_ticker_today.get(ticker, 0) + 1
         )
+
+    def sync_daily_stats(
+        self,
+        realized_pnl_today: float,
+        trades_today: int,
+        trades_per_ticker_today: dict[str, int],
+    ) -> None:
+        """
+        Replace today's counters with values recalculated from the order history
+        in the database. This is the source of truth: it survives restarts and
+        includes stop-loss/take-profit exits and manual closes.
+        """
+        self._maybe_reset_daily_counters()
+        self._daily_realized_pnl = realized_pnl_today
+        self._daily_loss_usd = max(0.0, -realized_pnl_today)
+        self._trades_today = trades_today
+        self._trades_per_ticker_today = dict(trades_per_ticker_today)
+
+    # ------------------------------------------------------------------
+    # Persistence of manual controls (pause / emergency stop)
+    # ------------------------------------------------------------------
+
+    def export_control_state(self) -> dict:
+        return {
+            "emergency_stopped": self._emergency_stopped,
+            "manual_paused": self._manual_paused,
+        }
+
+    def import_control_state(self, state: dict) -> None:
+        self._emergency_stopped = bool(state.get("emergency_stopped", False))
+        self._manual_paused = bool(state.get("manual_paused", False))
+        self._bot_running = not self._emergency_stopped
+
+    def note_entry(self, ticker: str) -> None:
+        """Count a new entry immediately (before the next sync from the database)."""
+        self._maybe_reset_daily_counters()
+        self._trades_today += 1
+        self._trades_per_ticker_today[ticker] = self._trades_per_ticker_today.get(ticker, 0) + 1
 
     def set_cooldown(self, ticker: str, seconds: int = 300) -> None:
         """Prevent trading a ticker for `seconds` after a trade."""
@@ -115,11 +168,22 @@ class RiskEngine:
         account_cash: float,
         open_position_count: int,
         market_open: bool,
+        size_multiplier: float = 1.0,
+        held_quantity: float = 0.0,
+        held_market_value: float = 0.0,
+        market: MarketConditions | None = None,
+        account_status: str = "ACTIVE",
     ) -> RiskCheckResult:
-        """Run all risk checks. Returns RiskCheckResult with passed=True only if safe to trade."""
+        """Run all risk checks. Returns RiskCheckResult with passed=True only if safe to trade.
+
+        BUY opens or adds to a long position. SELL only closes a position that is
+        actually held (it never opens a short).
+        """
         self._maybe_reset_daily_counters()
         s = self._settings
         result = RiskCheckResult(passed=True)
+        action = signal.trade_decision
+        is_exit = action == "SELL"
 
         # 1. Emergency stop / pause
         if self._emergency_stopped:
@@ -136,6 +200,12 @@ class RiskEngine:
         if not s.is_paper_mode and not s.real_trading_enabled:
             result.passed = False
             result.reasons.append("Real trading not explicitly enabled")
+            return result
+
+        # 2b. Broker account must be healthy
+        if account_status and account_status.upper() != "ACTIVE":
+            result.passed = False
+            result.reasons.append(f"Broker account status is {account_status}")
             return result
 
         # 3. Market must be open
@@ -159,59 +229,123 @@ class RiskEngine:
             result.reasons.append("Risk level is EXTREME — trade blocked")
 
         # 7. Shorting / options check
-        if signal.trade_decision in ("SHORT", "COVER") and not s.allow_shorting:
+        if action in ("SHORT", "COVER") and not s.allow_shorting:
             result.passed = False
             result.reasons.append("Shorting is disabled in config")
+        if action not in ("BUY", "SELL", "SHORT", "COVER"):
+            result.passed = False
+            result.reasons.append(f"Action {action} is not a trade")
 
-        # 8. Daily loss limit
-        if self._daily_loss_usd >= s.max_daily_loss_usd:
+        # 7b. SELL must close an existing long position
+        if is_exit and held_quantity <= 0:
+            result.passed = False
+            result.reasons.append(
+                f"No open {signal.ticker} position to sell (selling without a position would open a short)"
+            )
+
+        # 8. Daily loss limit (new entries only; exits always allowed to reduce risk)
+        if not is_exit and self._daily_loss_usd >= s.max_daily_loss_usd:
             result.passed = False
             result.reasons.append(
                 f"Daily loss limit reached: ${self._daily_loss_usd:.2f} >= ${s.max_daily_loss_usd}"
             )
 
-        # 9. Max open positions
-        if open_position_count >= s.max_open_positions:
-            if signal.trade_decision == "BUY":
-                result.passed = False
-                result.reasons.append(
-                    f"Max open positions reached: {open_position_count}/{s.max_open_positions}"
-                )
-
-        # 10. Max trades per ticker per day (default 3)
-        ticker_trades = self._trades_per_ticker_today.get(signal.ticker, 0)
-        if ticker_trades >= 3:
+        # 9. Max open positions (only a new ticker opens a new position)
+        if action == "BUY" and held_quantity <= 0 and open_position_count >= s.max_open_positions:
             result.passed = False
             result.reasons.append(
-                f"Max trades for {signal.ticker} today: {ticker_trades}/3"
+                f"Max open positions reached: {open_position_count}/{s.max_open_positions}"
             )
+
+        # 10. Max trades per day / per ticker per day
+        if not is_exit:
+            if self._trades_today >= s.max_trades_per_day:
+                result.passed = False
+                result.reasons.append(f"Max trades today: {self._trades_today}/{s.max_trades_per_day}")
+            ticker_trades = self._trades_per_ticker_today.get(signal.ticker, 0)
+            if ticker_trades >= s.max_trades_per_ticker_per_day:
+                result.passed = False
+                result.reasons.append(
+                    f"Max trades for {signal.ticker} today: {ticker_trades}/{s.max_trades_per_ticker_per_day}"
+                )
 
         # 11. Cooldown check
         cooldown = self._cooldown_until.get(signal.ticker)
-        if cooldown and datetime.now(timezone.utc) < cooldown:
+        if not is_exit and cooldown and datetime.now(timezone.utc) < cooldown:
             result.passed = False
             result.reasons.append(
                 f"{signal.ticker} in cooldown until {cooldown.strftime('%H:%M:%S UTC')}"
             )
 
-        # 12. Trade size calculation
-        if result.passed and current_price > 0:
-            max_spend = min(s.max_trade_size_usd, account_cash * 0.1)  # max 10% of cash
-            if max_spend < current_price:
+        # 12. Liquidity, volatility and price/volume confirmation
+        if market is not None:
+            if market.spread_pct is not None and market.spread_pct > s.max_spread_pct:
                 result.passed = False
                 result.reasons.append(
-                    f"Trade size too small: max ${max_spend:.2f} < share price ${current_price:.2f}"
+                    f"Spread too wide: {market.spread_pct:.2f}% > {s.max_spread_pct}%"
                 )
+            if (
+                not is_exit
+                and market.day_change_pct is not None
+                and abs(market.day_change_pct) > s.extreme_volatility_pct
+                and not s.allow_extreme_volatility
+            ):
+                result.passed = False
+                result.reasons.append(
+                    f"Extreme volatility: {market.day_change_pct:+.1f}% today (limit ±{s.extreme_volatility_pct}%)"
+                )
+        if action == "BUY" and s.require_price_volume_confirmation:
+            if market is None or market.day_change_pct is None or market.relative_volume is None:
+                result.passed = False
+                result.reasons.append("No price/volume data to confirm the move")
             else:
-                qty = max_spend / current_price
-                result.suggested_quantity = max(0.01, round(qty, 4))
-                result.suggested_stop_loss = round(current_price * 0.97, 2)  # 3% stop
-                result.suggested_take_profit = round(current_price * 1.05, 2)  # 5% target
+                if market.day_change_pct <= 0:
+                    result.passed = False
+                    result.reasons.append(
+                        f"Price does not confirm BUY: {market.day_change_pct:+.2f}% today"
+                    )
+                if market.relative_volume < s.min_relative_volume:
+                    result.passed = False
+                    result.reasons.append(
+                        f"Volume does not confirm: {market.relative_volume:.2f}x normal "
+                        f"(need {s.min_relative_volume}x)"
+                    )
 
-        # 13. Price sanity (no penny stocks in paper mode for safety)
-        if current_price < 1.0:
+        # 13. Price sanity (no penny stocks)
+        if current_price <= 0:
             result.passed = False
-            result.warnings.append(f"Penny stock detected (${current_price:.4f}) — blocked")
+            result.reasons.append("No current price available")
+        elif current_price < 1.0:
+            result.passed = False
+            result.reasons.append(f"Penny stock detected (${current_price:.4f}) — blocked")
+
+        # 14. Position size (fractional shares; the dollar cap always wins)
+        if result.passed:
+            if is_exit:
+                result.suggested_quantity = round(held_quantity, 6)
+            else:
+                multiplier = max(0.0, min(size_multiplier, 1.0))  # can shrink, never exceed the cap
+                max_spend = min(s.max_trade_size_usd, account_cash * 0.1) * multiplier
+                exposure_room = s.max_ticker_exposure_usd - held_market_value
+                max_spend = min(max_spend, exposure_room)
+                if max_spend < 1.0:
+                    result.passed = False
+                    if exposure_room < 1.0:
+                        result.reasons.append(
+                            f"Max exposure for {signal.ticker} reached: ${held_market_value:.2f} "
+                            f"of ${s.max_ticker_exposure_usd:.2f}"
+                        )
+                    else:
+                        result.reasons.append(f"Trade size too small: ${max_spend:.2f} (minimum $1)")
+                else:
+                    qty = int(max_spend / current_price * 10_000) / 10_000  # round DOWN to 4 dp
+                    if qty <= 0:
+                        result.passed = False
+                        result.reasons.append("Computed quantity is zero")
+                    else:
+                        result.suggested_quantity = qty
+                        result.suggested_stop_loss = round(current_price * (1 - s.stop_loss_pct / 100), 2)
+                        result.suggested_take_profit = round(current_price * (1 + s.take_profit_pct / 100), 2)
 
         if not result.passed and not result.reasons:
             result.reasons.append("Unknown risk check failure")
@@ -236,6 +370,8 @@ class RiskEngine:
                 (self._daily_loss_usd / s.max_daily_loss_usd * 100) if s.max_daily_loss_usd else 0, 1
             ),
             "trades_today": self._trades_today,
+            "max_trades_per_day": s.max_trades_per_day,
+            "realized_pnl_today": round(self._daily_realized_pnl, 2),
             "max_daily_loss_remaining": round(
                 max(0, s.max_daily_loss_usd - self._daily_loss_usd), 2
             ),

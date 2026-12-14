@@ -5,7 +5,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.services.risk.engine import MarketConditions
 
 
 @dataclass
@@ -121,3 +124,11 @@ class BrokerClient(ABC):
     async def is_market_open(self) -> bool:
         """Return True if the market is currently open for trading."""
         ...
+
+    async def get_market_conditions(self, ticker: str) -> "MarketConditions | None":
+        """Spread, day move and relative volume for confirmation checks.
+
+        Default: unknown (None). With price/volume confirmation enabled the
+        risk engine then blocks new entries, which is the safe choice.
+        """
+        return None

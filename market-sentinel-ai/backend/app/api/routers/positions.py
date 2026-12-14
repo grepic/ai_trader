@@ -67,7 +67,7 @@ async def get_portfolio(broker: Broker, db: DbSession):
 
 
 @router.post("/{ticker}/close")
-async def close_position(ticker: str, broker: Broker):
+async def close_position(ticker: str, broker: Broker, db: DbSession):
     """Close (liquidate) a specific open position via the broker."""
     ticker = ticker.upper()
     positions = await broker.get_positions()
@@ -77,11 +77,15 @@ async def close_position(ticker: str, broker: Broker):
         raise HTTPException(status_code=404, detail=f"No open position for {ticker}")
 
     order = await broker.close_position(ticker)
-    if not order:
-        raise HTTPException(status_code=500, detail=f"Broker failed to close {ticker}")
+    if not order or order.status in ("rejected", "error"):
+        detail = order.error_message if order and order.error_message else "unknown error"
+        raise HTTPException(status_code=502, detail=f"Broker failed to close {ticker}: {detail}")
+
+    from app.services.strategy.order_recorder import record_broker_order
+    await record_broker_order(db, order, reason="manual_close", paper_mode=broker.is_paper)
 
     return {
-        "status": "closed",
+        "status": "closed" if order.status == "filled" else order.status,
         "ticker": ticker,
         "broker_order_id": order.broker_order_id,
         "filled_price": order.filled_price,

@@ -11,9 +11,9 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.models.core import (
     AISignal,
-    Order,
     RiskEvent,
     SourceItem,
     SystemLog,
@@ -200,6 +200,8 @@ class TradingService:
         account = await self._broker.get_account()
         positions = await self._broker.get_positions()
         current_price = await self._broker.get_current_price(ticker) or 0.0
+        held = next((p for p in positions if p.ticker == ticker and p.quantity > 0), None)
+        market = await self._broker.get_market_conditions(ticker)
 
         risk_result = await self._risk.check_trade(
             signal=signal_out,
@@ -207,13 +209,14 @@ class TradingService:
             account_cash=account.cash,
             open_position_count=len(positions),
             market_open=market_open,
+            # Strategy multiplier is applied INSIDE the risk engine, so the
+            # max trade size can never be exceeded.
+            size_multiplier=strategy_decision.size_multiplier,
+            held_quantity=held.quantity if held else 0.0,
+            held_market_value=held.market_value if held else 0.0,
+            market=market,
+            account_status=account.status,
         )
-
-        # Apply strategy size multiplier to suggested quantity
-        if risk_result.passed and risk_result.suggested_quantity and strategy_decision.size_multiplier != 1.0:
-            risk_result.suggested_quantity = round(
-                risk_result.suggested_quantity * strategy_decision.size_multiplier, 4
-            )
 
         trade_decision = TradeDecision(
             ai_signal_id=ai_signal.id,
@@ -259,78 +262,91 @@ class TradingService:
     ) -> None:
         ticker = decision.ticker
         side = "buy" if decision.action == "BUY" else "sell"
-        qty = decision.quantity or 1.0
+        qty = decision.quantity
+        if not qty or qty <= 0:
+            await self._log("WARNING", "execution", f"{ticker}: no quantity — order not sent", ticker)
+            return
 
         logger.info(
-            "Executing PAPER %s: %s x%.4f @ ~$%.2f (conf=%.0f%%)",
+            "Executing %s %s: %s x%.4f @ ~$%.2f (conf=%.0f%%)",
+            "PAPER" if decision.paper_mode else "LIVE",
             side.upper(), ticker, qty, current_price, signal.confidence,
         )
 
-        broker_order = await self._broker.submit_market_order(
-            ticker=ticker,
-            side=side,
-            quantity=qty,
-            paper_mode=decision.paper_mode,
-        )
-
-        order = Order(
-            trade_decision_id=decision.id,
-            broker_order_id=broker_order.broker_order_id,
-            ticker=ticker,
-            side=side,
-            order_type="market",
-            quantity=qty,
-            filled_price=broker_order.filled_price,
-            filled_quantity=broker_order.filled_quantity,
-            status=broker_order.status,
-            paper_mode=decision.paper_mode,
-            submitted_at=broker_order.submitted_at or datetime.now(timezone.utc),
-            filled_at=broker_order.filled_at,
-            error_message=broker_order.error_message,
-        )
-        self._db.add(order)
-
-        if broker_order.status == "filled":
-            decision.executed = True
-            self._risk.set_cooldown(ticker, seconds=300)
-
-            await self._log(
-                "INFO",
-                "execution",
-                f"FILLED: {side.upper()} {qty:.4f} {ticker} @ ${broker_order.filled_price:.2f}",
-                ticker,
-                {"order_id": broker_order.broker_order_id, "signal_id": signal.id},
-            )
-
-            # Broadcast trade event to dashboard clients
-            await ws_manager.broadcast("trade", {
-                "ticker": ticker,
-                "side": side,
-                "quantity": qty,
-                "price": broker_order.filled_price or current_price,
-                "status": broker_order.status,
-                "paper_mode": decision.paper_mode,
-            })
-
-            # Send trade execution alert
-            await self._reporter.send_telegram(
-                self._reporter.format_trade_alert_telegram(
-                    action=decision.action,
-                    ticker=ticker,
-                    quantity=qty,
-                    price=broker_order.filled_price or current_price,
-                    confidence=signal.confidence,
-                    reasoning=signal.reasoning_summary,
-                    paper_mode=decision.paper_mode,
-                )
-            )
+        if side == "sell":
+            # Exit the whole held position (never opens a short)
+            broker_order = await self._broker.close_position(ticker)
+            if broker_order is None:
+                await self._log("WARNING", "execution", f"{ticker}: broker could not close position", ticker)
+                return
         else:
+            broker_order = await self._broker.submit_market_order(
+                ticker=ticker,
+                side=side,
+                quantity=qty,
+                paper_mode=decision.paper_mode,
+            )
+
+        from app.services.strategy.order_recorder import record_broker_order
+
+        await record_broker_order(
+            self._db,
+            broker_order,
+            reason=f"signal {signal.id}",
+            trade_decision_id=decision.id,
+            paper_mode=decision.paper_mode,
+        )
+
+        if broker_order.status in ("rejected", "error", "cancelled"):
             await self._log(
                 "WARNING",
                 "execution",
                 f"Order {broker_order.status}: {side.upper()} {qty} {ticker} — {broker_order.error_message}",
                 ticker,
             )
+            await self._db.flush()
+            return
+
+        # Order accepted (filled now, or pending until the broker fills it;
+        # pending orders are reconciled by the scheduler).
+        self._risk.set_cooldown(ticker, seconds=get_settings().trade_cooldown_seconds)
+        if side == "buy":
+            self._risk.note_entry(ticker)
+
+        if broker_order.status == "filled":
+            decision.executed = True
+
+        fill_price = broker_order.filled_price or current_price
+        await self._log(
+            "INFO",
+            "execution",
+            f"{broker_order.status.upper()}: {side.upper()} {qty:.4f} {ticker} @ ~${fill_price:.2f}",
+            ticker,
+            {"order_id": broker_order.broker_order_id, "signal_id": signal.id},
+        )
+
+        # Broadcast trade event to dashboard clients
+        await ws_manager.broadcast("trade", {
+            "ticker": ticker,
+            "side": side,
+            "quantity": qty,
+            "price": fill_price,
+            "status": broker_order.status,
+            "paper_mode": decision.paper_mode,
+        })
+
+        # Send trade execution alert
+        await self._reporter.send_telegram(
+            self._reporter.format_trade_alert_telegram(
+                action=decision.action,
+                ticker=ticker,
+                quantity=qty,
+                price=fill_price,
+                confidence=signal.confidence,
+                reasoning=signal.reasoning_summary,
+                paper_mode=decision.paper_mode,
+            )
+        )
 
         await self._db.flush()
 

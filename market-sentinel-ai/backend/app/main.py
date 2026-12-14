@@ -47,6 +47,25 @@ async def lifespan(app: FastAPI):
     # Seed default watchlist if empty
     await _seed_default_watchlist()
 
+    # Restore pause / emergency stop so a restart never silently resumes trading
+    from app.database import AsyncSessionLocal
+    from app.services.risk.state import get_risk_engine, load_control_state
+
+    async with AsyncSessionLocal() as db:
+        await load_control_state(db, get_risk_engine())
+
+        # The mock broker keeps positions in memory: rebuild them from stored orders
+        from sqlalchemy import select
+        from app.models.core import Order
+        from app.services.broker.factory import get_broker_client
+        from app.services.broker.mock_broker import MockBrokerClient
+
+        broker = get_broker_client()
+        if isinstance(broker, MockBrokerClient):
+            orders = (await db.execute(select(Order).where(Order.status == "filled"))).scalars().all()
+            broker.restore_from_orders(list(orders))
+            logger.info("Mock broker restored from %d filled orders", len(orders))
+
     # Start background scheduler
     scheduler = create_scheduler()
     scheduler.start()

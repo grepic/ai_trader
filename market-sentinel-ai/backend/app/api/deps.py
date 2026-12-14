@@ -11,16 +11,8 @@ from app.database import get_db
 from app.services.broker.factory import get_broker_client
 from app.services.broker.base import BrokerClient
 from app.services.risk.engine import RiskEngine
-
-# Module-level singleton risk engine (shared state across requests)
-_risk_engine: RiskEngine | None = None
-
-
-def get_risk_engine() -> RiskEngine:
-    global _risk_engine
-    if _risk_engine is None:
-        _risk_engine = RiskEngine(broker=get_broker_client())
-    return _risk_engine
+# One RiskEngine shared with the scheduler — see app.services.risk.state
+from app.services.risk.state import get_risk_engine
 
 
 DbSession = Annotated[AsyncSession, Depends(get_db)]

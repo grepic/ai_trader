@@ -13,11 +13,40 @@ from app.services.broker.base import AccountInfo, BrokerClient, BrokerOrder, Pos
 logger = logging.getLogger(__name__)
 
 
-class AlpacaBrokerClient(BrokerClient):
-    """Alpaca Markets REST API v2 client."""
+# Alpaca order statuses -> the app's own statuses
+_STATUS_MAP = {
+    "new": "pending",
+    "accepted": "pending",
+    "pending_new": "pending",
+    "accepted_for_bidding": "pending",
+    "held": "pending",
+    "calculated": "pending",
+    "pending_replace": "pending",
+    "replaced": "pending",
+    "done_for_day": "pending",
+    "partially_filled": "partially_filled",
+    "filled": "filled",
+    "canceled": "cancelled",
+    "pending_cancel": "pending",
+    "expired": "cancelled",
+    "stopped": "pending",
+    "suspended": "pending",
+    "rejected": "rejected",
+}
 
-    def __init__(self, api_key: str, secret_key: str, base_url: str):
+DATA_URL = "https://data.alpaca.markets"
+
+
+class AlpacaBrokerClient(BrokerClient):
+    """Alpaca Markets REST API v2 client.
+
+    Trading endpoints live on paper-api / api.alpaca.markets; market data
+    (quotes, snapshots) lives on data.alpaca.markets.
+    """
+
+    def __init__(self, api_key: str, secret_key: str, base_url: str, data_feed: str = "iex"):
         self._base_url = base_url.rstrip("/")
+        self._data_feed = data_feed
         self._headers = {
             "APCA-API-KEY-ID": api_key,
             "APCA-API-SECRET-KEY": secret_key,
@@ -35,6 +64,12 @@ class AlpacaBrokerClient(BrokerClient):
             headers=self._headers,
             timeout=10.0,
         )
+
+    async def _get_data(self, path: str, **params: Any) -> dict[str, Any]:
+        async with httpx.AsyncClient(base_url=DATA_URL, headers=self._headers, timeout=10.0) as c:
+            r = await c.get(path, params={"feed": self._data_feed, **params})
+            r.raise_for_status()
+            return r.json()
 
     async def _get(self, path: str, **params: Any) -> dict[str, Any] | list[Any]:
         async with self._client() as c:
@@ -149,9 +184,26 @@ class AlpacaBrokerClient(BrokerClient):
         return await self._delete(f"/v2/orders/{broker_order_id}")
 
     async def close_position(self, ticker: str) -> BrokerOrder | None:
+        """Liquidate the whole position. Alpaca answers with the closing order."""
         try:
-            data = await self._delete(f"/v2/positions/{ticker.upper()}")
-            return None  # Alpaca returns 204 on position close
+            async with self._client() as c:
+                r = await c.delete(f"/v2/positions/{ticker.upper()}")
+            if r.status_code == 404:
+                return None
+            if r.status_code >= 400:
+                return BrokerOrder(
+                    broker_order_id="",
+                    ticker=ticker.upper(),
+                    side="sell",
+                    order_type="market",
+                    quantity=0.0,
+                    status="rejected",
+                    error_message=f"HTTP {r.status_code}: {r.text[:300]}",
+                )
+            data = r.json() if r.content else {}
+            if isinstance(data, dict) and data.get("id"):
+                return self._parse_order(data)
+            return None
         except Exception as e:
             logger.error("Failed to close position %s: %s", ticker, e)
             return None
@@ -168,7 +220,7 @@ class AlpacaBrokerClient(BrokerClient):
             side=data.get("side", ""),
             order_type=data.get("type", ""),
             quantity=float(data.get("qty", 0)),
-            status=data.get("status", "pending"),
+            status=_STATUS_MAP.get(str(data.get("status", "new")), "pending"),
             limit_price=float(data["limit_price"]) if data.get("limit_price") else None,
             filled_price=float(data["filled_avg_price"]) if data.get("filled_avg_price") else None,
             filled_quantity=float(data["filled_qty"]) if data.get("filled_qty") else None,
@@ -194,16 +246,44 @@ class AlpacaBrokerClient(BrokerClient):
         return [self._parse_order(o) for o in data]
 
     async def get_current_price(self, ticker: str) -> float | None:
+        """Latest trade price from the market data API (falls back to quote mid)."""
         try:
-            data = await self._get(f"/v2/stocks/{ticker.upper()}/quotes/latest")
-            assert isinstance(data, dict)
-            quote = data.get("quote", {})
-            ask = quote.get("ap", 0)
-            bid = quote.get("bp", 0)
+            snap = await self._get_data(f"/v2/stocks/{ticker.upper()}/snapshot")
+            trade = snap.get("latestTrade") or {}
+            if trade.get("p"):
+                return float(trade["p"])
+            quote = snap.get("latestQuote") or {}
+            ask, bid = float(quote.get("ap") or 0), float(quote.get("bp") or 0)
             if ask and bid:
                 return (ask + bid) / 2
             return ask or bid or None
-        except Exception:
+        except Exception as e:
+            logger.warning("Alpaca price failed for %s: %s", ticker, e)
+            return None
+
+    async def get_market_conditions(self, ticker: str):
+        from app.services.market_data.market_hours import relative_volume
+        from app.services.risk.engine import MarketConditions
+
+        try:
+            snap = await self._get_data(f"/v2/stocks/{ticker.upper()}/snapshot")
+            quote = snap.get("latestQuote") or {}
+            ask, bid = float(quote.get("ap") or 0), float(quote.get("bp") or 0)
+            spread = ((ask - bid) / ((ask + bid) / 2) * 100) if ask and bid else None
+            day = snap.get("dailyBar") or {}
+            prev = snap.get("prevDailyBar") or {}
+            last = float((snap.get("latestTrade") or {}).get("p") or day.get("c") or 0)
+            prev_close = float(prev.get("c") or 0)
+            change = ((last / prev_close - 1) * 100) if last and prev_close else None
+            rvol = relative_volume(float(day.get("v") or 0), float(prev.get("v") or 0))
+            return MarketConditions(
+                spread_pct=round(spread, 4) if spread is not None else None,
+                day_change_pct=round(change, 3) if change is not None else None,
+                relative_volume=rvol,
+                source=f"alpaca:{self._data_feed}",
+            )
+        except Exception as e:
+            logger.warning("Alpaca snapshot failed for %s: %s", ticker, e)
             return None
 
     async def is_market_open(self) -> bool:

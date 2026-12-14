@@ -4,7 +4,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 from datetime import datetime, timezone
 
-from app.services.risk.engine import RiskEngine
+from app.services.risk.engine import MarketConditions, RiskEngine
 from app.schemas.core import AISignalOut
 
 
@@ -32,6 +32,10 @@ def make_signal(
     )
 
 
+# Market data that confirms a BUY (price up, normal+ volume, tight spread)
+GOOD_MARKET = MarketConditions(spread_pct=0.05, day_change_pct=1.2, relative_volume=1.5, source="test")
+
+
 @pytest.fixture
 def risk():
     return RiskEngine()
@@ -54,6 +58,7 @@ class TestEmergencyStop:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
         assert "Emergency stop" in result.notes
@@ -75,6 +80,7 @@ class TestManualPause:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
         assert "paused" in result.notes.lower()
@@ -91,6 +97,7 @@ class TestManualPause:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is True
 
@@ -107,6 +114,7 @@ class TestDailyLossLimit:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
         assert "Daily loss limit" in result.notes
@@ -122,6 +130,7 @@ class TestDailyLossLimit:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is True
 
@@ -136,6 +145,7 @@ class TestConfidenceThreshold:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
         assert "confidence" in result.notes.lower()
@@ -149,6 +159,7 @@ class TestConfidenceThreshold:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is True
 
@@ -163,6 +174,7 @@ class TestMaxTradeSizeCalculation:
             account_cash=1000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is True
         assert result.suggested_quantity is not None
@@ -180,6 +192,7 @@ class TestMaxTradeSizeCalculation:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
 
@@ -189,9 +202,10 @@ class TestMaxTradeSizeCalculation:
         result = await risk.check_trade(
             signal=signal,
             current_price=500.0,  # Expensive stock
-            account_cash=10.0,    # Almost no cash
+            account_cash=5.0,     # Almost no cash: 10% = $0.50 < $1 minimum
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
 
@@ -206,6 +220,7 @@ class TestMaxPositions:
             account_cash=10000.0,
             open_position_count=5,  # At max (default 5)
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
         assert "Max open positions" in result.notes
@@ -236,6 +251,7 @@ class TestExtremeRisk:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
         assert "EXTREME" in result.notes
@@ -252,6 +268,194 @@ class TestCooldown:
             account_cash=10000.0,
             open_position_count=0,
             market_open=True,
+            market=GOOD_MARKET,
         )
         assert result.passed is False
         assert "cooldown" in result.notes.lower()
+
+
+class TestPositionSizing:
+    """The $25 limit must work for expensive stocks via fractional shares."""
+
+    @pytest.mark.asyncio
+    async def test_expensive_stock_gets_fractional_quantity(self, risk):
+        result = await risk.check_trade(
+            signal=make_signal(confidence=90.0),
+            current_price=480.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+            market=GOOD_MARKET,
+        )
+        assert result.passed is True
+        assert result.suggested_quantity * 480.0 <= 25.0 + 1e-9
+        assert result.suggested_quantity > 0.05
+
+    @pytest.mark.asyncio
+    async def test_size_multiplier_never_exceeds_cap(self, risk):
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+            market=GOOD_MARKET,
+            size_multiplier=1.5,
+        )
+        assert result.passed is True
+        assert result.suggested_quantity * 100.0 <= 25.0 + 1e-9
+
+    @pytest.mark.asyncio
+    async def test_size_multiplier_can_shrink(self, risk):
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+            market=GOOD_MARKET,
+            size_multiplier=0.5,
+        )
+        assert abs(result.suggested_quantity - 0.125) < 1e-9
+
+    @pytest.mark.asyncio
+    async def test_ticker_exposure_limit(self, risk):
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=1,
+            market_open=True,
+            market=GOOD_MARKET,
+            held_quantity=0.5,
+            held_market_value=50.0,
+        )
+        assert result.passed is False
+        assert any("exposure" in r.lower() for r in result.reasons)
+
+
+class TestSellRules:
+    @pytest.mark.asyncio
+    async def test_sell_without_position_is_blocked(self, risk):
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0, trade_decision="SELL"),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+            market=GOOD_MARKET,
+        )
+        assert result.passed is False
+        assert any("short" in r.lower() for r in result.reasons)
+
+    @pytest.mark.asyncio
+    async def test_sell_closes_whole_held_position(self, risk):
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0, trade_decision="SELL"),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=1,
+            market_open=True,
+            held_quantity=0.25,
+            held_market_value=25.0,
+        )
+        assert result.passed is True
+        assert result.suggested_quantity == 0.25
+
+    @pytest.mark.asyncio
+    async def test_sell_allowed_after_daily_loss_limit(self, risk):
+        risk.record_trade_result("AAPL", -80.0)
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0, trade_decision="SELL"),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=1,
+            market_open=True,
+            held_quantity=0.25,
+            held_market_value=25.0,
+        )
+        assert result.passed is True
+
+
+class TestMarketConfirmation:
+    @pytest.mark.asyncio
+    async def test_buy_blocked_without_market_data(self, risk):
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+        )
+        assert result.passed is False
+
+    @pytest.mark.asyncio
+    async def test_buy_blocked_when_price_falling(self, risk):
+        market = MarketConditions(spread_pct=0.05, day_change_pct=-0.8, relative_volume=2.0)
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+            market=market,
+        )
+        assert result.passed is False
+        assert any("Price does not confirm" in r for r in result.reasons)
+
+    @pytest.mark.asyncio
+    async def test_wide_spread_blocked(self, risk):
+        market = MarketConditions(spread_pct=2.0, day_change_pct=1.0, relative_volume=2.0)
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+            market=market,
+        )
+        assert result.passed is False
+        assert any("Spread" in r for r in result.reasons)
+
+    @pytest.mark.asyncio
+    async def test_extreme_volatility_blocked(self, risk):
+        market = MarketConditions(spread_pct=0.05, day_change_pct=12.0, relative_volume=3.0)
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+            market=market,
+        )
+        assert result.passed is False
+        assert any("volatility" in r.lower() for r in result.reasons)
+
+    @pytest.mark.asyncio
+    async def test_abnormal_account_blocked(self, risk):
+        result = await risk.check_trade(
+            signal=make_signal(confidence=95.0),
+            current_price=100.0,
+            account_cash=100_000.0,
+            open_position_count=0,
+            market_open=True,
+            market=GOOD_MARKET,
+            account_status="ACCOUNT_RESTRICTED",
+        )
+        assert result.passed is False
+
+
+class TestControlStatePersistence:
+    def test_export_import_roundtrip(self, risk):
+        risk.emergency_stop()
+        state = risk.export_control_state()
+        fresh = RiskEngine()
+        fresh.import_control_state(state)
+        assert fresh.get_status()["emergency_stopped"] is True
+        assert fresh.get_status()["bot_running"] is False
+
+    def test_sync_daily_stats_sets_loss(self, risk):
+        risk.sync_daily_stats(-60.0, 4, {"AAPL": 3, "MSFT": 1})
+        status = risk.get_status()
+        assert status["daily_loss_usd"] == 60.0
+        assert status["trades_today"] == 4

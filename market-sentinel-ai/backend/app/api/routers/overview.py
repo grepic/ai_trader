@@ -8,6 +8,8 @@ from fastapi import APIRouter
 from sqlalchemy import select, func
 
 from app.api.deps import DbSession, Broker, Risk
+from app.config import get_settings
+from app.services.risk.state import sync_daily_stats
 from app.models.core import AISignal, PortfolioSnapshot, TradeDecision
 from app.schemas.core import AISignalOut, BotStatusOut, PortfolioSnapshotOut, RiskStatusOut, TradeDecisionOut
 
@@ -24,6 +26,7 @@ async def get_overview(db: DbSession, broker: Broker, risk: Risk):
     account = await broker.get_account()
     positions = await broker.get_positions()
     market_open = await broker.is_market_open()
+    await sync_daily_stats(db, risk)
     risk_status = risk.get_status()
 
     # Latest portfolio snapshot
@@ -77,7 +80,7 @@ async def get_overview(db: DbSession, broker: Broker, risk: Risk):
         max_daily_loss_usd=risk_status["max_daily_loss_usd"],
         daily_loss_pct=risk_status["daily_loss_pct"],
         open_positions=len(positions),
-        max_open_positions=5,
+        max_open_positions=get_settings().max_open_positions,
         trades_today=risk_status["trades_today"],
         trading_allowed=risk_status["bot_running"] and market_open,
         market_open=market_open,

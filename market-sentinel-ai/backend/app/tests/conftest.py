@@ -31,3 +31,14 @@ def _no_network_market_data(monkeypatch):
     from app.services.market_data import price_feed
     price_feed.invalidate_cache()
     yield
+
+
+@pytest.fixture(autouse=True)
+def _fresh_shared_risk_engine():
+    """Each test starts with a clean shared RiskEngine (no leftover emergency stop)."""
+    from app.api.rate_limit import bot_control_limiter
+    from app.services.risk.state import reset_risk_engine
+    reset_risk_engine()
+    bot_control_limiter.reset()
+    yield
+    reset_risk_engine()

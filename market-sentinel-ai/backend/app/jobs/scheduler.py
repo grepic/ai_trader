@@ -17,22 +17,21 @@ from app.services.broker.factory import get_broker_client
 from app.services.data_ingestion.ingestion_service import DataIngestionService
 from app.services.reporting.reporter import ReportingService
 from app.services.risk.engine import RiskEngine
+from app.services.risk.state import get_risk_engine, sync_daily_stats
+from app.services.strategy.order_recorder import reconcile_open_orders, record_broker_order
 from app.services.strategy.pnl_tracker import PnLTracker
 from app.services.strategy.trading_service import TradingService
 from app.ws.manager import ws_manager
 
 logger = logging.getLogger(__name__)
 
-_risk_engine: RiskEngine | None = None
 reporter = ReportingService()
 pnl_tracker = PnLTracker()
 
 
 def _get_risk() -> RiskEngine:
-    global _risk_engine
-    if _risk_engine is None:
-        _risk_engine = RiskEngine()
-    return _risk_engine
+    # Same instance the API uses, so pause / emergency stop really stop trading
+    return get_risk_engine()
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +57,7 @@ async def job_process_signals() -> None:
         broker = get_broker_client()
         risk = _get_risk()
         async with AsyncSessionLocal() as db:
+            await sync_daily_stats(db, risk)
             service = TradingService(db=db, broker=broker, risk_engine=risk)
             count = await service.process_unprocessed_items()
             await db.commit()
@@ -65,6 +65,19 @@ async def job_process_signals() -> None:
                 logger.info("Signal processing: %d items processed", count)
     except Exception as e:
         logger.error("Signal processing job failed: %s", e)
+
+
+async def job_reconcile_orders() -> None:
+    """Pull the latest status of orders that are still open at the broker."""
+    try:
+        broker = get_broker_client()
+        async with AsyncSessionLocal() as db:
+            changed = await reconcile_open_orders(db, broker)
+            await db.commit()
+            if changed:
+                logger.info("Order reconciliation: %d order(s) updated", changed)
+    except Exception as e:
+        logger.error("Order reconciliation job failed: %s", e)
 
 
 async def job_portfolio_snapshot() -> None:
@@ -218,6 +231,8 @@ async def job_risk_monitor() -> None:
     """Check risk thresholds and send alerts if approaching limits."""
     try:
         risk = _get_risk()
+        async with AsyncSessionLocal() as db:
+            await sync_daily_stats(db, risk)
         status = risk.get_status()
 
         # Alert at 70% of daily loss limit
@@ -310,9 +325,14 @@ async def job_monitor_positions() -> None:
                 )
 
                 order = await broker.close_position(ticker)
-                if not order:
+                if not order or order.status in ("rejected", "error", "cancelled"):
                     logger.warning("Failed to close %s on %s", ticker, trigger)
                     continue
+                # Record the exit so realized P&L and the daily loss limit see it
+                await record_broker_order(
+                    db, order, reason=trigger, trade_decision_id=decision.id, paper_mode=broker.is_paper
+                )
+                await db.commit()
 
                 pnl = pos.unrealized_pl
                 severity = "warning" if trigger == "stop_loss" else "info"
@@ -381,6 +401,17 @@ def create_scheduler() -> AsyncIOScheduler:
         misfire_grace_time=30,
     )
 
+    # Order status reconciliation — every minute
+    scheduler.add_job(
+        job_reconcile_orders,
+        trigger=IntervalTrigger(minutes=1),
+        id="reconcile_orders",
+        name="Order Reconciliation",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=30,
+    )
+
     # Portfolio snapshot — every 5 minutes
     scheduler.add_job(
         job_portfolio_snapshot,
@@ -411,19 +442,19 @@ def create_scheduler() -> AsyncIOScheduler:
         coalesce=True,
     )
 
-    # Daily report — 4:30 PM ET (21:30 UTC, after market close)
+    # Daily report — 4:30 PM New York time on weekdays (handles daylight saving)
     scheduler.add_job(
         job_daily_report,
-        trigger=CronTrigger(hour=21, minute=30, timezone="UTC"),
+        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=30, timezone="America/New_York"),
         id="daily_report",
         name="Daily Report",
         max_instances=1,
     )
 
-    # Morning report — 9:00 AM ET (14:00 UTC, before market open)
+    # Morning report — 9:00 AM New York time on weekdays, before the open
     scheduler.add_job(
         job_morning_report,
-        trigger=CronTrigger(hour=14, minute=0, timezone="UTC"),
+        trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=0, timezone="America/New_York"),
         id="morning_report",
         name="Morning Report",
         max_instances=1,

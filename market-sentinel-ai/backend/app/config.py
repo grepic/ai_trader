@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -52,6 +51,28 @@ class Settings(BaseSettings):
     min_confidence_for_alert: float = 50.0
     allow_shorting: bool = False
     allow_options: bool = False
+    max_trades_per_day: int = 20
+    max_trades_per_ticker_per_day: int = 3
+    max_ticker_exposure_usd: float = 50.0
+    max_spread_pct: float = 0.5  # block if bid/ask spread is wider than this (% of price)
+    extreme_volatility_pct: float = 8.0  # block new entries if |day move| exceeds this
+    allow_extreme_volatility: bool = False
+    require_price_volume_confirmation: bool = True
+    min_relative_volume: float = 1.0  # today's volume vs normal pace for this time of day
+    stop_loss_pct: float = 3.0
+    take_profit_pct: float = 5.0
+    trade_cooldown_seconds: int = 300
+
+    # --- Data / demo mode ---
+    # Demo sources generate FAKE headlines for testing the pipeline. They are
+    # only used when DEMO_MODE=true and every item is clearly labelled [DEMO].
+    demo_mode: bool = False
+    # Mock broker: pretend the market is always open (demo only). Default uses real NYSE hours.
+    mock_market_always_open: bool = False
+
+    # --- API security ---
+    # When set, all POST/DELETE/PUT endpoints require header "Authorization: Bearer <token>".
+    api_token: str = ""
 
     # --- Telegram ---
     telegram_bot_token: str = ""
@@ -74,17 +95,15 @@ class Settings(BaseSettings):
     reddit_client_id: str = ""
     reddit_client_secret: str = ""
 
-    @field_validator("real_trading_enabled", mode="before")
-    @classmethod
-    def enforce_paper_trading_safety(cls, v: bool) -> bool:
-        """Real trading requires explicit double opt-in."""
-        paper_only = os.environ.get("PAPER_TRADING_ONLY", "true").lower()
-        if paper_only == "true" and str(v).lower() == "true":
+    @model_validator(mode="after")
+    def enforce_paper_trading_safety(self) -> "Settings":
+        """Real trading requires explicit double opt-in (works for env vars and .env file)."""
+        if self.paper_trading_only and self.real_trading_enabled:
             raise ValueError(
                 "Cannot enable REAL_TRADING_ENABLED when PAPER_TRADING_ONLY=true. "
                 "Set PAPER_TRADING_ONLY=false first (understand the risks)."
             )
-        return v
+        return self
 
     @property
     def cors_origins_list(self) -> list[str]:

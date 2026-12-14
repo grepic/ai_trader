@@ -31,6 +31,9 @@ class RateLimiter:
             )
         self._history[key].append(now)
 
+    def reset(self) -> None:
+        self._history.clear()
+
 
 # 5 calls per 60 seconds for dangerous bot control endpoints
 bot_control_limiter = RateLimiter(calls=5, period=60)
