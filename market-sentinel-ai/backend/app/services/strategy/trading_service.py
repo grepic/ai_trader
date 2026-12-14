@@ -6,7 +6,7 @@ Trading Service — orchestrates the full pipeline:
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,7 +27,7 @@ from app.services.broker.base import BrokerClient
 from app.services.reporting.reporter import ReportingService
 from app.services.risk.engine import RiskEngine
 from app.services.strategy.strategies import DEFAULT_ACTIVE_STRATEGIES, evaluate_strategies
-from app.services.verification.engine import VerificationEngine
+from app.services.verification.engine import RelatedItem, VerificationEngine
 from app.ws.manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -88,7 +88,29 @@ class TradingService:
             return
 
         # --- 1. VERIFICATION ---
+        # Other items about this ticker from the last 24 hours (from the DB, so
+        # corroboration works across jobs and restarts)
+        since = datetime.now(timezone.utc) - timedelta(hours=24)
+        rel_rows = await self._db.execute(
+            select(SourceItem).where(
+                SourceItem.ticker_detected == ticker,
+                SourceItem.id != item.id,
+                SourceItem.collected_at >= since,
+            ).limit(200)
+        )
+        related = [
+            RelatedItem(
+                source_id=r.id,
+                source_name=r.source_name,
+                source_type=r.source_type,
+                headline=r.headline or "",
+                content=r.content,
+                dedup_hash=r.dedup_hash,
+            )
+            for r in rel_rows.scalars().all()
+        ]
         ver_result = self._verifier.verify(
+            related=related,
             source_id=item.id,
             source_name=item.source_name,
             source_type=item.source_type,

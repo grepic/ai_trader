@@ -145,3 +145,82 @@ class TestYfinanceMultiIndex:
         assert [b.close for b in bars] == [100.0, 101.0, 102.0]
         assert bars[0].day == date(2024, 1, 2)
         assert bars[2].volume == 3e6
+
+
+class TestCorroboration:
+    def _verify(self, related):
+        from app.services.verification.engine import VerificationEngine
+        return VerificationEngine().verify(
+            source_id="a",
+            source_name="Reuters",
+            source_type="news",
+            ticker="AAPL",
+            headline="Apple beats quarterly earnings estimates, revenue up 12%",
+            content=None,
+            published_at=datetime.now(timezone.utc),
+            related=related,
+        )
+
+    def test_single_reuters_story_is_alert_only(self):
+        assert self._verify([]).recommended_action == "ALERT_ONLY"
+
+    def test_two_independent_credible_sources_allow_trade(self):
+        from app.services.verification.engine import RelatedItem
+        result = self._verify([
+            RelatedItem("b", "Bloomberg", "news", "Apple earnings beat expectations as quarterly revenue jumps"),
+        ])
+        assert result.corroborating_source_ids == ["b"]
+        assert result.recommended_action == "TRADE_ALLOWED"
+
+    def test_reposts_of_same_story_do_not_count(self):
+        from app.services.verification.engine import RelatedItem
+        same = "Apple beats quarterly earnings estimates, revenue up 12%"
+        result = self._verify([
+            RelatedItem("b", "Yahoo Finance", "news", same),
+            RelatedItem("c", "MarketWatch", "news", same),
+        ])
+        assert result.corroborating_source_ids == []
+        assert result.recommended_action == "ALERT_ONLY"
+
+    def test_same_publisher_twice_is_not_independent(self):
+        from app.services.verification.engine import RelatedItem
+        result = self._verify([
+            RelatedItem("b", "reuters.com", "news", "Apple quarterly earnings beat, strong revenue growth"),
+        ])
+        assert result.corroborating_source_ids == []
+
+    def test_low_credibility_source_does_not_corroborate(self):
+        from app.services.verification.engine import RelatedItem
+        result = self._verify([
+            RelatedItem("b", "reddit/r/stocks", "social", "AAPL earnings beat, strong revenue growth"),
+        ])
+        assert result.corroborating_source_ids == []
+
+
+class TestDemoSources:
+    def test_demo_sources_off_by_default(self, monkeypatch):
+        from app.config import get_settings
+        from app.services.data_ingestion.sources import get_all_sources
+        get_settings.cache_clear()
+        monkeypatch.delenv("DEMO_MODE", raising=False)
+        names = [type(s).__name__ for s in get_all_sources()]
+        assert not any(n.startswith("Mock") for n in names)
+        get_settings.cache_clear()
+
+    async def test_demo_items_are_labelled(self, monkeypatch):
+        from app.config import get_settings
+        from app.services.data_ingestion.sources import MockNewsSource, get_all_sources
+        monkeypatch.setenv("DEMO_MODE", "true")
+        get_settings.cache_clear()
+        try:
+            assert any(type(s).__name__ == "MockNewsSource" for s in get_all_sources())
+            import random
+            random.seed(1)
+            items = []
+            while not items:
+                items = await MockNewsSource().fetch(["AAPL"])
+            assert "[DEMO]" in items[0]["source_name"]
+            assert items[0]["headline"].startswith("[DEMO]")
+            assert ".invalid/" in items[0]["source_url"]
+        finally:
+            get_settings.cache_clear()

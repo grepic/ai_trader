@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -31,8 +31,13 @@ class BaseSource:
 
 
 # ---------------------------------------------------------------------------
-# Mock / Demo source (always available — no API keys needed)
+# DEMO sources — FAKE data for trying the pipeline without API keys.
+# Only active with DEMO_MODE=true. Every item is labelled [DEMO] in its source
+# name and headline, and its URL uses the reserved ".invalid" domain, so fake
+# news can never be mistaken for a real Reuters article or SEC filing.
 # ---------------------------------------------------------------------------
+
+DEMO_TAG = "[DEMO]"
 
 _MOCK_EVENTS = [
     ("{ticker} beats Q3 earnings estimates by 12%, raises full-year guidance", "positive", "earnings"),
@@ -68,13 +73,13 @@ class MockNewsSource(BaseSource):
                 # Randomly pick a credible news source
                 source = random.choice(["Reuters", "Bloomberg", "AP", "CNBC", "MarketWatch", "Benzinga"])
                 items.append({
-                    "source_name": source,
+                    "source_name": f"{source} {DEMO_TAG}",
                     "source_type": self.source_type,
-                    "source_url": f"https://{source.lower().replace(' ', '')}.com/news/{ticker.lower()}-{random.randint(1000,9999)}",
-                    "author": f"{source} Staff",
+                    "source_url": f"https://demo.invalid/news/{ticker.lower()}-{random.randint(1000,9999)}",
+                    "author": f"Demo generator ({source}-style)",
                     "published_at": published,
                     "ticker_detected": ticker,
-                    "headline": headline,
+                    "headline": f"{DEMO_TAG} {headline}",
                     "content": f"Detailed analysis: {headline}. Market participants are watching closely as {ticker} navigates this development. " * 3,
                     "raw_data": {"mock": True, "sentiment_hint": sentiment_hint, "event_type": event_type},
                 })
@@ -98,13 +103,13 @@ class MockSECSource(BaseSource):
             if random.random() < 0.04:  # ~4% chance per cycle
                 form_type, description = random.choice(self._FORM_TYPES)
                 items.append({
-                    "source_name": "SEC EDGAR",
+                    "source_name": f"SEC EDGAR {DEMO_TAG}",
                     "source_type": "sec",
-                    "source_url": f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&symbol={ticker}&type={form_type}",
-                    "author": "SEC EDGAR",
+                    "source_url": f"https://demo.invalid/sec/{ticker.lower()}-{form_type.replace(' ', '')}",
+                    "author": "Demo generator",
                     "published_at": _now() - timedelta(hours=random.randint(1, 6)),
                     "ticker_detected": ticker,
-                    "headline": f"{ticker} files {form_type}: {description}",
+                    "headline": f"{DEMO_TAG} {ticker} files {form_type}: {description}",
                     "content": (
                         f"Company {ticker} has filed a {form_type} form with the SEC. "
                         f"{description}. Investors should review the full filing for complete details."
@@ -137,13 +142,13 @@ class MockSocialSource(BaseSource):
                 platform = random.choice(["Twitter/X", "Reddit/r/stocks", "StockTwits"])
                 followers = random.randint(100, 50_000)
                 items.append({
-                    "source_name": platform,
+                    "source_name": f"{platform} {DEMO_TAG}",
                     "source_type": "social",
-                    "source_url": f"https://{platform.split('/')[0].lower()}.com/status/{random.randint(10**15, 10**16)}",
-                    "author": f"trader_{random.randint(100,999)}",
+                    "source_url": f"https://demo.invalid/social/{random.randint(10**15, 10**16)}",
+                    "author": f"demo_user_{random.randint(100,999)}",
                     "published_at": _now() - timedelta(minutes=random.randint(1, 30)),
                     "ticker_detected": ticker,
-                    "headline": post[:200],
+                    "headline": f"{DEMO_TAG} {post}"[:200],
                     "content": post,
                     "raw_data": {
                         "mock": True,
@@ -401,10 +406,10 @@ class StockTwitsSource(BaseSource):
 # Earnings calendar (mock implementation; real data from Alpha Vantage / Quandl)
 # ---------------------------------------------------------------------------
 
-class EarningsCalendarSource(BaseSource):
-    """Mock upcoming earnings announcements."""
+class MockEarningsCalendarSource(BaseSource):
+    """DEMO upcoming earnings announcements (random dates)."""
 
-    source_name = "earnings_calendar"
+    source_name = "earnings_calendar_demo"
     source_type = "earnings"
 
     async def fetch(self, tickers: list[str]) -> list[dict[str, Any]]:
@@ -415,13 +420,13 @@ class EarningsCalendarSource(BaseSource):
                 days_ahead = random.randint(1, 14)
                 earnings_date = _now() + timedelta(days=days_ahead)
                 items.append({
-                    "source_name": self.source_name,
+                    "source_name": f"Earnings calendar {DEMO_TAG}",
                     "source_type": self.source_type,
-                    "source_url": f"https://www.earningswhispers.com/stocks/{ticker.lower()}",
-                    "author": "Earnings Calendar",
+                    "source_url": f"https://demo.invalid/earnings/{ticker.lower()}",
+                    "author": "Demo generator",
                     "published_at": _now(),
                     "ticker_detected": ticker,
-                    "headline": f"{ticker} reports earnings in {days_ahead} day(s) — {earnings_date.strftime('%b %d')}",
+                    "headline": f"{DEMO_TAG} {ticker} reports earnings in {days_ahead} day(s) — {earnings_date.strftime('%b %d')}",
                     "content": (
                         f"{ticker} is scheduled to report quarterly earnings on {earnings_date.strftime('%Y-%m-%d')}. "
                         f"Analysts are watching EPS estimates and revenue guidance closely."
@@ -436,23 +441,230 @@ class EarningsCalendarSource(BaseSource):
 
 
 # ---------------------------------------------------------------------------
+# SEC EDGAR (real filings) — free, but the SEC requires a User-Agent that
+# identifies you: set SEC_USER_AGENT="Your Name your@email.com".
+# ---------------------------------------------------------------------------
+
+_8K_ITEMS = {
+    "1.01": "entry into a material agreement",
+    "1.02": "termination of a material agreement",
+    "1.03": "bankruptcy or receivership",
+    "2.01": "completion of an acquisition or disposition",
+    "2.02": "results of operations (earnings)",
+    "2.05": "restructuring / exit costs",
+    "2.06": "material impairment",
+    "3.01": "delisting notice",
+    "4.02": "non-reliance on previous financial statements",
+    "5.02": "director or officer change",
+    "7.01": "Regulation FD disclosure",
+    "8.01": "other material events",
+}
+
+
+class SecEdgarSource(BaseSource):
+    source_name = "SEC EDGAR"
+    source_type = "sec"
+    _FORMS = {"8-K", "10-Q", "10-K", "6-K", "SC 13D", "SC 13G"}
+    _cik_map: dict[str, str] = {}
+
+    async def _load_cik_map(self, client: httpx.AsyncClient) -> None:
+        if self._cik_map:
+            return
+        r = await client.get("https://www.sec.gov/files/company_tickers.json")
+        r.raise_for_status()
+        for row in r.json().values():
+            SecEdgarSource._cik_map[str(row["ticker"]).upper()] = str(row["cik_str"]).zfill(10)
+
+    async def fetch(self, tickers: list[str]) -> list[dict[str, Any]]:
+        settings = get_settings()
+        if not settings.sec_user_agent:
+            return []
+        items: list[dict[str, Any]] = []
+        cutoff = (_now() - timedelta(days=2)).date().isoformat()
+        try:
+            async with httpx.AsyncClient(
+                headers={"User-Agent": settings.sec_user_agent}, timeout=15.0
+            ) as client:
+                await self._load_cik_map(client)
+                for ticker in tickers:
+                    cik = self._cik_map.get(ticker.upper())
+                    if not cik:
+                        continue
+                    r = await client.get(f"https://data.sec.gov/submissions/CIK{cik}.json")
+                    if r.status_code != 200:
+                        continue
+                    recent = r.json().get("filings", {}).get("recent", {})
+                    forms = recent.get("form", [])
+                    for i, form in enumerate(forms[:40]):
+                        filed = recent["filingDate"][i]
+                        if form not in self._FORMS or filed < cutoff:
+                            continue
+                        accession = recent["accessionNumber"][i]
+                        doc = recent.get("primaryDocument", [""] * len(forms))[i]
+                        items_field = recent.get("items", [""] * len(forms))[i] or ""
+                        described = [
+                            _8K_ITEMS[code.strip()] for code in items_field.split(",") if code.strip() in _8K_ITEMS
+                        ]
+                        what = "; ".join(described) if described else form
+                        url = (
+                            f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
+                            f"{accession.replace('-', '')}/{doc}"
+                        )
+                        items.append({
+                            "source_name": self.source_name,
+                            "source_type": self.source_type,
+                            "source_url": url,
+                            "author": "SEC EDGAR",
+                            "published_at": datetime.fromisoformat(filed).replace(tzinfo=timezone.utc),
+                            "ticker_detected": ticker,
+                            "headline": f"{ticker} filed {form} with the SEC: {what}",
+                            "content": f"{ticker} filed form {form} on {filed}. Items: {what}. Full filing: {url}",
+                            "raw_data": {"form_type": form, "accession": accession, "items": items_field},
+                        })
+        except Exception as e:
+            logger.warning("SEC EDGAR fetch failed: %s", e)
+        return items
+
+
+class AlphaVantageEarningsSource(BaseSource):
+    """Upcoming earnings dates from Alpha Vantage (needs ALPHAVANTAGE_KEY)."""
+
+    source_name = "Alpha Vantage earnings calendar"
+    source_type = "earnings"
+
+    async def fetch(self, tickers: list[str]) -> list[dict[str, Any]]:
+        key = get_settings().alphavantage_key
+        if not key:
+            return []
+        items: list[dict[str, Any]] = []
+        wanted = {t.upper() for t in tickers}
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                r = await client.get(
+                    "https://www.alphavantage.co/query",
+                    params={"function": "EARNINGS_CALENDAR", "horizon": "3month", "apikey": key},
+                )
+                r.raise_for_status()
+                lines = r.text.strip().splitlines()
+            if not lines or not lines[0].startswith("symbol"):
+                return []
+            header = lines[0].split(",")
+            for line in lines[1:]:
+                row = dict(zip(header, line.split(",")))
+                symbol = row.get("symbol", "").upper()
+                if symbol not in wanted:
+                    continue
+                report_date = row.get("reportDate", "")
+                try:
+                    days_ahead = (date.fromisoformat(report_date) - _now().date()).days
+                except ValueError:
+                    continue
+                if not 0 <= days_ahead <= 14:
+                    continue
+                estimate = row.get("estimate") or "n/a"
+                items.append({
+                    "source_name": self.source_name,
+                    "source_type": self.source_type,
+                    "source_url": "https://www.alphavantage.co/documentation/#earnings-calendar",
+                    "author": "Alpha Vantage",
+                    "published_at": _now(),
+                    "ticker_detected": symbol,
+                    "headline": f"{symbol} reports earnings on {report_date} (EPS estimate {estimate})",
+                    "content": f"{symbol} is scheduled to report earnings on {report_date}. Consensus EPS estimate: {estimate}.",
+                    "raw_data": row,
+                })
+        except Exception as e:
+            logger.warning("Alpha Vantage earnings fetch failed: %s", e)
+        return items
+
+
+class XSource(BaseSource):
+    """Recent X/Twitter posts mentioning $TICKER (needs TWITTER_BEARER_TOKEN, paid API tier)."""
+
+    source_name = "X/Twitter"
+    source_type = "social"
+
+    async def fetch(self, tickers: list[str]) -> list[dict[str, Any]]:
+        token = get_settings().twitter_bearer_token
+        if not token:
+            return []
+        items: list[dict[str, Any]] = []
+        try:
+            async with httpx.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=15.0
+            ) as client:
+                for ticker in tickers:
+                    r = await client.get(
+                        "https://api.twitter.com/2/tweets/search/recent",
+                        params={
+                            "query": f"${ticker} -is:retweet lang:en",
+                            "max_results": 10,
+                            "tweet.fields": "created_at,public_metrics,author_id",
+                            "expansions": "author_id",
+                            "user.fields": "username,verified,public_metrics",
+                        },
+                    )
+                    if r.status_code == 429:
+                        logger.warning("X API rate limit reached")
+                        break
+                    if r.status_code != 200:
+                        continue
+                    payload = r.json()
+                    users = {u["id"]: u for u in payload.get("includes", {}).get("users", [])}
+                    for tw in payload.get("data", []):
+                        user = users.get(tw.get("author_id"), {})
+                        followers = user.get("public_metrics", {}).get("followers_count", 0)
+                        text = tw.get("text", "")
+                        items.append({
+                            "source_name": self.source_name,
+                            "source_type": self.source_type,
+                            "source_url": f"https://x.com/i/web/status/{tw.get('id')}",
+                            "author": user.get("username"),
+                            "published_at": datetime.fromisoformat(tw["created_at"].replace("Z", "+00:00"))
+                            if tw.get("created_at") else _now(),
+                            "ticker_detected": ticker,
+                            "headline": text[:200],
+                            "content": text,
+                            "raw_data": {
+                                "followers": followers,
+                                "verified": user.get("verified", False),
+                                "metrics": tw.get("public_metrics", {}),
+                            },
+                        })
+        except Exception as e:
+            logger.warning("X/Twitter fetch failed: %s", e)
+        return items
+
+
+# ---------------------------------------------------------------------------
 # Source registry
 # ---------------------------------------------------------------------------
 
 def get_all_sources() -> list[BaseSource]:
-    """Return all configured data sources in priority order."""
+    """Return all configured data sources in priority order.
+
+    Real sources silently return nothing when their API key is missing.
+    Demo (fake) sources are added only when DEMO_MODE=true.
+    """
     settings = get_settings()
     sources: list[BaseSource] = [
         # Official sources first (highest trust)
-        MockSECSource(),
-        EarningsCalendarSource(),
+        SecEdgarSource(),
+        AlphaVantageEarningsSource(),
         # Quality news
-        MockNewsSource(),
         NewsAPISource(),
         AlphaVantageNewsSource(),
         # Social (lower trust — requires corroboration)
+        XSource(),
         RedditSource(),
         StockTwitsSource(),
-        MockSocialSource(),
     ]
+    if settings.demo_mode:
+        logger.warning("DEMO_MODE is on: fake [DEMO] news, filings and posts are generated")
+        sources += [
+            MockSECSource(),
+            MockEarningsCalendarSource(),
+            MockNewsSource(),
+            MockSocialSource(),
+        ]
     return sources

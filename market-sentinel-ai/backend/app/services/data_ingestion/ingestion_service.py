@@ -62,12 +62,17 @@ class DataIngestionService:
 
         dedup_hash = self._verifier.compute_dedup_hash(headline, ticker)
 
-        # Check for existing item with same hash
+        # Skip only if the SAME publisher already sent this story. The same story
+        # from another publisher is kept: verification counts it as a repost
+        # (not as independent confirmation), which is needed for the audit trail.
         existing = await self._db.execute(
-            select(SourceItem.id).where(SourceItem.dedup_hash == dedup_hash)
+            select(SourceItem.id).where(
+                SourceItem.dedup_hash == dedup_hash,
+                SourceItem.source_name == data.get("source_name", "unknown"),
+            ).limit(1)
         )
-        if existing.scalar_one_or_none():
-            return False  # Already processed
+        if existing.first():
+            return False  # Already collected
 
         item = SourceItem(
             source_name=data.get("source_name", "unknown"),

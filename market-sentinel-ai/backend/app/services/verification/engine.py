@@ -57,6 +57,24 @@ _HIGH_TRUST_TYPES = {"sec", "official"}
 
 
 @dataclass
+class RelatedItem:
+    """Another recently collected item about the same ticker (from the database)."""
+    source_id: str
+    source_name: str
+    source_type: str
+    headline: str
+    content: str | None = None
+    dedup_hash: str | None = None
+
+
+def _publisher(name: str) -> str:
+    """Normalise a source name so 'Reuters', 'reuters.com' and 'Reuters [DEMO]' match."""
+    n = re.sub(r"\[.*?\]", "", (name or "").lower())
+    n = n.replace(".com", "").replace("www.", "")
+    return re.sub(r"[^a-z0-9]", "", n)
+
+
+@dataclass
 class VerificationResult:
     ticker: str
     credibility_score: float
@@ -89,7 +107,8 @@ class VerificationEngine:
 
     def get_credibility_score(self, source_name: str, source_type: str) -> float:
         """Return credibility score 0-100 for a given source."""
-        name_lower = source_name.lower().replace(" ", "_")
+        # Whole-word matching: "x" must not match "Fox", "ft" must not match "Microsoft"
+        name_lower = "_".join(t for t in re.split(r"[^a-z0-9]+", source_name.lower()) if t)
         type_lower = source_type.lower()
 
         # Check source type first (highest priority)
@@ -100,7 +119,7 @@ class VerificationEngine:
 
         # Check by name
         for key, score in _SOURCE_CREDIBILITY.items():
-            if key in name_lower:
+            if re.search(rf"(^|_){re.escape(key)}(_|$)", name_lower):
                 return float(score)
 
         # Check by type
@@ -176,6 +195,7 @@ class VerificationEngine:
         content: str | None,
         published_at: datetime | None,
         existing_hashes: dict[str, list[str]] | None = None,
+        related: list[RelatedItem] | None = None,
     ) -> VerificationResult:
         """
         Score a source item and return a verification result.
@@ -191,25 +211,50 @@ class VerificationEngine:
         # 1. Credibility score
         credibility = self.get_credibility_score(source_name, source_type)
 
-        # 2. Corroboration — count independent sources for same story
-        all_hashes = existing_hashes or self._seen_hashes
+        # 2. Corroboration — count INDEPENDENT credible sources for the same event.
         corroborating_ids: list[str] = []
-        if dedup_hash in all_hashes:
-            # Filter to sources different from this one
-            corroborating_ids = [s for s in all_hashes[dedup_hash] if s != source_id]
+        repost_count = 0
+        if related is not None:
+            # Preferred path: related items come from the database (survives restarts).
+            # Independent = different publisher, different wording (not a copy of
+            # the same original story), same event type and same direction, and
+            # itself credible. Copies of the same story only count as reposts.
+            own_publisher = _publisher(source_name)
+            independent_publishers: dict[str, str] = {}
+            for r in related:
+                if r.source_id == source_id:
+                    continue
+                r_hash = r.dedup_hash or self.compute_dedup_hash(r.headline, ticker)
+                if r_hash == dedup_hash:
+                    repost_count += 1
+                    continue
+                pub = _publisher(r.source_name)
+                if not pub or pub == own_publisher or pub in independent_publishers:
+                    continue
+                r_text = f"{r.headline} {r.content or ''}"
+                if self.detect_event_type(r_text, r.source_type) != event_type:
+                    continue
+                if self.detect_sentiment(r_text) != sentiment:
+                    continue
+                if self.get_credibility_score(r.source_name, r.source_type) < 65:
+                    continue
+                independent_publishers[pub] = r.source_id
+            corroborating_ids = list(independent_publishers.values())
+            corroboration_score = min(100.0, len(corroborating_ids) * 50.0)
+        else:
+            # Legacy in-memory path (single process, same-hash matching)
+            all_hashes = existing_hashes or self._seen_hashes
+            if dedup_hash in all_hashes:
+                corroborating_ids = [s for s in all_hashes[dedup_hash] if s != source_id]
+            if dedup_hash not in self._seen_hashes:
+                self._seen_hashes[dedup_hash] = []
+            if source_id not in self._seen_hashes[dedup_hash]:
+                self._seen_hashes[dedup_hash].append(source_id)
+            corroboration_score = min(100.0, len(corroborating_ids) * 25.0)
+            repost_count = max(0, len(corroborating_ids) - 4)
 
-        # Update our dedup registry
-        if dedup_hash not in self._seen_hashes:
-            self._seen_hashes[dedup_hash] = []
-        if source_id not in self._seen_hashes[dedup_hash]:
-            self._seen_hashes[dedup_hash].append(source_id)
-
-        # Score corroboration: each additional unique credible source adds points
-        # But re-tweets / reposts of same content don't count as independent
-        corroboration_score = min(100.0, len(corroborating_ids) * 25.0)
-
-        # 3. Duplicate story penalty (if many reposts, we penalize the score)
-        duplicate_penalty = min(20.0, max(0, len(corroborating_ids) - 4) * 5.0)
+        # 3. Duplicate story penalty (many reposts of one original story)
+        duplicate_penalty = min(20.0, repost_count * 5.0)
         duplicate_story_score = max(0, 100.0 - duplicate_penalty)
 
         # 4. Freshness / market reaction score
@@ -248,6 +293,10 @@ class VerificationEngine:
             notes_parts.append(
                 f"Source type '{source_type}' requires independent corroboration — none found yet"
             )
+        elif related is not None and len(corroborating_ids) < 1:
+            # Spec: at least 2 independent credible sources unless official filing
+            recommended_action = "ALERT_ONLY" if final_confidence >= 40 else "IGNORE"
+            notes_parts.append("Only one source so far — needs a second independent credible source")
         elif final_confidence >= 70 and credibility >= 65:
             recommended_action = "TRADE_ALLOWED"
             notes_parts.append(f"Confidence {final_confidence:.1f} meets threshold")
@@ -259,7 +308,9 @@ class VerificationEngine:
             notes_parts.append(f"Confidence {final_confidence:.1f} too low")
 
         if corroborating_ids:
-            notes_parts.append(f"{len(corroborating_ids)} corroborating source(s) found")
+            notes_parts.append(f"{len(corroborating_ids)} independent corroborating source(s) found")
+        if repost_count:
+            notes_parts.append(f"{repost_count} repost(s) of the same story (not counted as confirmation)")
 
         return VerificationResult(
             ticker=ticker,

@@ -90,6 +90,9 @@ class Settings(BaseSettings):
     newsapi_key: str = ""
     alphavantage_key: str = ""
 
+    # --- SEC EDGAR (free; SEC requires "Name email" in the User-Agent) ---
+    sec_user_agent: str = ""
+
     # --- Social APIs ---
     twitter_bearer_token: str = ""
     reddit_client_id: str = ""
